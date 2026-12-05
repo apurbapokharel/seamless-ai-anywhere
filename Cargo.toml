@@ -2,7 +2,19 @@
 name = "sai"
 version = "0.1.0"
 edition = "2024"
+description = "Manage and move Claude Code conversations across machines over ssh"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/apurbapokharel/seamless-ai-anywhere"
+publish = false
 
 [dependencies]
 ratatui = "0.30.2"
 serde_json = "1.0.154"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
+
+[package.metadata.dist]
+dist = true
