@@ -4,5 +4,6 @@ pub mod claude_store;
 pub mod machine;
 pub mod machines;
 pub mod ops;
+pub mod remote;
 pub mod tree;
 pub mod ui;

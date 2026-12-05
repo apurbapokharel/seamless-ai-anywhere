@@ -1,7 +1,7 @@
 //! Reads Claude Code's conversation store on a machine.
 //! This is the only module that knows Claude Code's file format.
 
-use crate::machine::Machine;
+use crate::machine::{LineFilter, Machine};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io;
@@ -84,6 +84,23 @@ pub fn list_sessions(machine: &dyn Machine) -> io::Result<Vec<Session>> {
     Ok(sessions)
 }
 
+/// The lines `parse` needs: titles and user prompts, without tool results.
+/// Replies are only counted. On a remote machine this runs as grep there,
+/// so only these lines cross the network. Local and remote use the same
+/// rule, so a machine looks the same either way.
+fn summary_filter() -> LineFilter {
+    LineFilter {
+        keep_any: vec![
+            r#""type":"user""#,
+            r#""type":"custom-title""#,
+            r#""type":"ai-title""#,
+        ],
+        drop_any: vec![r#""tool_use_id""#, r#""type":"assistant""#],
+        // An assistant line with a text block: a reply, not only tool calls.
+        count_all: vec![r#""type":"assistant""#, r#""type":"text""#],
+    }
+}
+
 fn list_in(
     machine: &dyn Machine,
     root: &Path,
@@ -91,43 +108,46 @@ fn list_in(
     open: &HashSet<String>,
     sessions: &mut Vec<Session>,
 ) -> io::Result<()> {
+    // First list every conversation file, then read them all in one go.
+    let mut found = Vec::new();
     for dir in machine.list_dir(root)?.into_iter().filter(|d| d.is_dir) {
         let dir_path = root.join(&dir.name);
         for file in machine.list_dir(&dir_path)? {
-            let Some(id) = file.name.strip_suffix(".jsonl") else {
-                continue;
-            };
-            if file.is_dir {
-                continue;
+            if !file.is_dir && file.name.ends_with(".jsonl") {
+                found.push((dir.name.clone(), dir_path.join(&file.name), file));
             }
-            let path = dir_path.join(&file.name);
-            let text = machine.read_to_string(&path)?;
-            let info = parse(&text);
-            let project_path = project_path(&info.cwds, &dir.name);
-            sessions.push(Session {
-                id: id.to_string(),
-                project_path,
-                project_dir: dir.name.clone(),
-                title: info
-                    .custom_title
-                    .or(info.ai_title)
-                    .or_else(|| {
-                        info.first_prompt
-                            .as_ref()
-                            .map(|p| p.chars().take(PROMPT_TITLE_LEN).collect())
-                    })
-                    .unwrap_or_else(|| "(empty conversation)".to_string()),
-                modified: file.modified,
-                size: file.size,
-                file: path,
-                first_prompt: info.first_prompt,
-                last_prompt: info.last_prompt,
-                prompt_count: info.prompt_count,
-                reply_count: info.reply_count,
-                open: open.contains(id),
-                archived,
-            });
         }
+    }
+    let paths: Vec<PathBuf> = found.iter().map(|(_, p, _)| p.clone()).collect();
+    let summaries = machine.filter_lines(&paths, &summary_filter())?;
+    for ((dir_name, path, file), summary) in found.into_iter().zip(summaries) {
+        let id = file.name.trim_end_matches(".jsonl");
+        let mut info = parse(&summary.lines);
+        info.reply_count = summary.count;
+        let project_path = project_path(&info.cwds, &dir_name);
+        sessions.push(Session {
+            id: id.to_string(),
+            project_path,
+            project_dir: dir_name.clone(),
+            title: info
+                .custom_title
+                .or(info.ai_title)
+                .or_else(|| {
+                    info.first_prompt
+                        .as_ref()
+                        .map(|p| p.chars().take(PROMPT_TITLE_LEN).collect())
+                })
+                .unwrap_or_else(|| "(empty conversation)".to_string()),
+            modified: file.modified,
+            size: file.size,
+            file: path,
+            first_prompt: info.first_prompt,
+            last_prompt: info.last_prompt,
+            prompt_count: info.prompt_count,
+            reply_count: info.reply_count,
+            open: open.contains(id),
+            archived,
+        });
     }
     Ok(())
 }
@@ -223,7 +243,6 @@ fn parse(text: &str) -> ParsedInfo {
                     info.last_prompt = Some(p);
                 }
             }
-            Some("assistant") if has_text(&v) => info.reply_count += 1,
             _ => {}
         }
     }
@@ -252,16 +271,4 @@ fn user_prompt(v: &Value) -> Option<String> {
     }
     let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     Some(one_line.chars().take(PROMPT_LEN).collect())
-}
-
-/// Whether an assistant line contains text, not only tool calls or thinking.
-fn has_text(v: &Value) -> bool {
-    v.get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items
-                .iter()
-                .any(|i| i.get("type").and_then(Value::as_str) == Some("text"))
-        })
 }

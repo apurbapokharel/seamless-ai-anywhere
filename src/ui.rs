@@ -4,6 +4,7 @@ use crate::claude_store::{self, Session};
 use crate::machine::Machine;
 use crate::machines::{self, SshConfig};
 use crate::ops;
+use crate::remote::{Reach, RemoteMachine};
 use crate::tree::{self, Node, Row, View};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -13,15 +14,19 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, SystemTime};
 
 const HELP: &[(&str, &str)] = &[
     ("Tab", "switch between machines and conversations"),
     ("n", "add a machine"),
     ("x", "remove the machine under the cursor"),
+    ("r", "check a machine again, or re-read its conversations"),
+    ("c / C", "connect to the machine / drop its connection"),
     ("j / ↓", "move down"),
     ("k / ↑", "move up"),
     ("l / →", "expand folder"),
@@ -44,6 +49,7 @@ const HELP: &[(&str, &str)] = &[
 ];
 
 const LEGEND: &[(&str, &str)] = &[
+    ("● ? ✗", "machine: connected / needs login / cannot reach"),
     ("✗", "project folder no longer exists"),
     ("●", "open in a running Claude"),
     ("✓", "selected"),
@@ -114,9 +120,63 @@ struct Confirm {
     targets: Vec<Session>,
 }
 
-pub struct App {
+/// One machine's conversations and tree.
+struct Pane {
+    machine: Rc<dyn Machine>,
+    /// The conversations have been read. A remote machine starts unread.
+    loaded: bool,
+    sessions: Vec<Session>,
+    root: Node,
+    collapsed: HashSet<String>,
+    missing: HashSet<String>,
+    rows: Vec<Row>,
+    list: ListState,
     /// Selected conversations, by file.
     marked: HashSet<PathBuf>,
+}
+
+impl Pane {
+    fn new(
+        machine: Rc<dyn Machine>,
+        sessions: Vec<Session>,
+        missing: HashSet<String>,
+        show_archived: bool,
+    ) -> Self {
+        let root = tree::build(&sessions, show_archived);
+        let collapsed = tree::initially_collapsed(&root);
+        Self {
+            machine,
+            loaded: true,
+            sessions,
+            root,
+            collapsed,
+            missing,
+            rows: Vec::new(),
+            list: ListState::default(),
+            marked: HashSet::new(),
+        }
+    }
+
+    /// A remote machine not read yet.
+    fn unread(alias: &str) -> Self {
+        let mut pane = Self::new(
+            Rc::new(RemoteMachine::new(alias)),
+            Vec::new(),
+            HashSet::new(),
+            false,
+        );
+        pane.loaded = false;
+        pane
+    }
+}
+
+/// Results from background threads, so a slow machine never freezes the UI.
+enum Msg {
+    Reach(String, Reach),
+    Loaded(String, Result<(Vec<Session>, HashSet<String>), String>),
+}
+
+pub struct App {
     confirm: Option<Confirm>,
     dialog: Option<Dialog>,
     focus: Focus,
@@ -125,55 +185,68 @@ pub struct App {
     shown: Vec<String>,
     /// Cursor in the machines column. 0 is `local`.
     machine_list: ListState,
-    /// This computer.
-    machine: Box<dyn Machine>,
-    sessions: Vec<Session>,
+    /// This computer: its ssh config and sai settings.
+    local: Rc<dyn Machine>,
+    /// The selected machine.
+    pane: Pane,
+    /// The other machines that have been opened, by name.
+    panes: HashMap<String, Pane>,
+    /// Whether each remote machine can be used.
+    reach: HashMap<String, Reach>,
+    /// Remote machines being read now.
+    loading: HashSet<String>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
     show_archived: bool,
     /// Result of the last action, shown under the tree.
     status: Option<(String, bool)>,
-    root: Node,
-    collapsed: HashSet<String>,
-    missing: HashSet<String>,
     only_missing: bool,
-    rows: Vec<Row>,
-    list: ListState,
     help: bool,
 }
 
 impl App {
     pub fn new(machine: Box<dyn Machine>, sessions: Vec<Session>) -> Self {
-        let root = tree::build(&sessions, false);
-        let collapsed = tree::initially_collapsed(&root);
-        let missing = missing_projects(machine.as_ref(), &sessions);
-        let ssh = machines::read_ssh_config(machine.as_ref());
-        let shown = machines::load_shown(machine.as_ref());
+        let local: Rc<dyn Machine> = Rc::from(machine);
+        let missing = missing_projects(local.as_ref(), &sessions);
+        let ssh = machines::read_ssh_config(local.as_ref());
+        let shown = machines::load_shown(local.as_ref());
+        let (tx, rx) = channel();
         let mut app = Self {
-            marked: HashSet::new(),
             confirm: None,
             dialog: None,
             focus: Focus::Tree,
             ssh,
             shown,
             machine_list: ListState::default().with_selected(Some(0)),
-            machine,
-            sessions,
+            pane: Pane::new(local.clone(), sessions, missing, false),
+            local,
+            panes: HashMap::new(),
+            reach: HashMap::new(),
+            loading: HashSet::new(),
+            tx,
+            rx,
             show_archived: false,
             status: None,
-            root,
-            collapsed,
-            missing,
             only_missing: false,
-            rows: Vec::new(),
-            list: ListState::default(),
             help: false,
         };
+        for alias in app.shown.clone() {
+            app.check(&alias);
+        }
         app.refresh_rows(None);
         app
     }
 
     pub fn run(mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         loop {
+            while let Ok(msg) = self.rx.try_recv() {
+                self.on_msg(msg);
+            }
             terminal.draw(|f| self.draw(f))?;
+            // Wake up now and then for background results.
+            if !event::poll(Duration::from_millis(150))? {
+                continue;
+            }
             let Event::Key(key) = event::read()? else {
                 continue;
             };
@@ -199,22 +272,37 @@ impl App {
             }
             match key.code {
                 KeyCode::Char('q') => return Ok(()),
-                KeyCode::Esc if !self.marked.is_empty() => self.marked.clear(),
+                KeyCode::Esc if !self.pane.marked.is_empty() => self.pane.marked.clear(),
                 KeyCode::Esc => return Ok(()),
-                KeyCode::Tab | KeyCode::BackTab => self.switch_focus(),
+                KeyCode::Tab | KeyCode::BackTab => self.switch_focus(terminal)?,
                 KeyCode::Char('n') => self.start_add(),
                 KeyCode::Char('?') => self.help = true,
+                KeyCode::Char('r') => self.refresh(),
+                KeyCode::Char('c') if self.focus == Focus::Machines => self.connect(terminal)?,
+                KeyCode::Char('C') if self.focus == Focus::Machines => self.disconnect(),
+                KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right
+                    if self.focus == Focus::Machines =>
+                {
+                    self.switch_focus(terminal)?
+                }
                 _ if self.focus == Focus::Machines => self.machines_key(key.code),
+                // Changing another machine comes with remote actions.
+                KeyCode::Enter | KeyCode::Char('a' | 'u' | 'd') if self.pane_is_remote() => self
+                    .set_status(
+                        "Resume, archive and delete on other machines are not built yet.",
+                        true,
+                    ),
                 KeyCode::Enter => self.resume(terminal)?,
                 KeyCode::Char(' ') => self.toggle_mark(),
                 KeyCode::Char('M') => self.mark_missing(),
                 KeyCode::Char('d') => self.request(Action::Delete),
                 KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
                 KeyCode::Char('k') | KeyCode::Up => self.move_by(-1),
-                KeyCode::Char('g') | KeyCode::Home => self.list.select(Some(0)),
-                KeyCode::Char('G') | KeyCode::End => {
-                    self.list.select(Some(self.rows.len().saturating_sub(1)))
-                }
+                KeyCode::Char('g') | KeyCode::Home => self.pane.list.select(Some(0)),
+                KeyCode::Char('G') | KeyCode::End => self
+                    .pane
+                    .list
+                    .select(Some(self.pane.rows.len().saturating_sub(1))),
                 KeyCode::Char('l') | KeyCode::Right => self.expand(),
                 KeyCode::Char('h') | KeyCode::Left => self.collapse(),
                 KeyCode::Char('m') => {
@@ -225,12 +313,104 @@ impl App {
                 KeyCode::Char('u') => self.request(Action::Restore),
                 KeyCode::Char('A') => {
                     self.show_archived = !self.show_archived;
-                    self.root = tree::build(&self.sessions, self.show_archived);
+                    self.pane.root = tree::build(&self.pane.sessions, self.show_archived);
                     self.refresh_rows(self.current_folder());
                 }
                 _ => {}
             }
         }
+    }
+
+    fn pane_is_remote(&self) -> bool {
+        self.selected_machine().is_some()
+    }
+
+    /// Check a remote machine in the background.
+    fn check(&mut self, alias: &str) {
+        self.reach.insert(alias.to_string(), Reach::Checking);
+        let (tx, alias) = (self.tx.clone(), alias.to_string());
+        std::thread::spawn(move || {
+            let reach = RemoteMachine::new(&alias).check();
+            let _ = tx.send(Msg::Reach(alias, reach));
+        });
+    }
+
+    /// Read a remote machine's conversations in the background.
+    fn load(&mut self, alias: &str) {
+        if !self.loading.insert(alias.to_string()) {
+            return;
+        }
+        let (tx, alias) = (self.tx.clone(), alias.to_string());
+        std::thread::spawn(move || {
+            let m = RemoteMachine::new(&alias);
+            let result = claude_store::list_sessions(&m)
+                .map(|sessions| {
+                    let missing = missing_projects(&m, &sessions);
+                    (sessions, missing)
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Loaded(alias, result));
+        });
+    }
+
+    fn on_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::Reach(alias, reach) => {
+                let online = reach == Reach::Online;
+                self.reach.insert(alias.clone(), reach);
+                if online && self.selected_machine() == Some(&alias) && !self.pane.loaded {
+                    self.load(&alias);
+                }
+            }
+            Msg::Loaded(alias, result) => {
+                // Not loading any more: disconnected meanwhile.
+                if !self.loading.remove(&alias) {
+                    return;
+                }
+                let pane = match result {
+                    Ok((sessions, missing)) => Pane::new(
+                        Rc::new(RemoteMachine::new(&alias)),
+                        sessions,
+                        missing,
+                        self.show_archived,
+                    ),
+                    Err(e) => {
+                        self.reach.insert(alias.clone(), Reach::Offline(e));
+                        return;
+                    }
+                };
+                if self.selected_machine() == Some(&alias) {
+                    self.pane = pane;
+                    self.refresh_rows(None);
+                } else {
+                    self.panes.insert(alias, pane);
+                }
+            }
+        }
+    }
+
+    /// Show the machine under the cursor in the machines column.
+    fn select_machine(&mut self, index: usize) {
+        let old = self.pane.machine.name().to_string();
+        self.machine_list.select(Some(index));
+        let new = self.selected_machine().unwrap_or("local").to_string();
+        if old == new {
+            return;
+        }
+        let pane = match self.panes.remove(&new) {
+            Some(pane) => pane,
+            None if new == "local" => unreachable!("local is always kept"),
+            None => Pane::unread(&new),
+        };
+        let old_pane = std::mem::replace(&mut self.pane, pane);
+        if old_pane.loaded || old == "local" {
+            self.panes.insert(old, old_pane);
+        }
+        if !self.pane.loaded && self.reach.get(&new) == Some(&Reach::Online) {
+            self.load(&new);
+        }
+        self.pane.root = tree::build(&self.pane.sessions, self.show_archived);
+        self.refresh_rows(self.current_folder());
     }
 
     /// The selected machine's ssh alias, or `None` for `local`.
@@ -241,25 +421,87 @@ impl App {
             .map(String::as_str)
     }
 
-    fn switch_focus(&mut self) {
-        self.focus = match self.focus {
-            Focus::Tree => Focus::Machines,
-            // Remote trees come with browsing remote machines.
-            Focus::Machines if self.selected_machine().is_some() => {
-                self.set_status("Browsing remote machines is not built yet.", true);
-                Focus::Machines
-            }
-            Focus::Machines => Focus::Tree,
+    /// Move between the columns. Entering a remote machine that needs a
+    /// login hands the terminal to ssh first.
+    fn switch_focus(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        if self.focus == Focus::Tree {
+            self.focus = Focus::Machines;
+            return Ok(());
+        }
+        if self.pane.loaded {
+            self.focus = Focus::Tree;
+            return Ok(());
+        }
+        let Some(alias) = self.selected_machine().map(str::to_string) else {
+            return Ok(());
         };
+        match self.reach.get(&alias).cloned().unwrap_or(Reach::Checking) {
+            Reach::Checking => self.set_status("Still checking the machine…", false),
+            Reach::Online => self.set_status("Reading conversations…", false),
+            Reach::NeedsLogin(_) | Reach::Offline(_) => self.login(terminal, &alias)?,
+        }
+        Ok(())
+    }
+
+    /// `c`: connect to the machine under the cursor.
+    fn connect(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        match self.selected_machine().map(str::to_string) {
+            None => self.set_status("local needs no connection.", false),
+            Some(alias) if self.reach.get(&alias) == Some(&Reach::Online) => {
+                self.set_status(&format!("Already connected to {alias}."), false)
+            }
+            Some(alias) => self.login(terminal, &alias)?,
+        }
+        Ok(())
+    }
+
+    /// Log in with the terminal handed to ssh, for a password or host key.
+    fn login(&mut self, terminal: &mut DefaultTerminal, alias: &str) -> io::Result<()> {
+        let m = RemoteMachine::new(alias);
+        let ok = with_terminal(terminal, || {
+            let ok = m.login()?;
+            if !ok {
+                println!("\nsai: could not connect. Press Enter to go back.");
+                let _ = io::stdin().read_line(&mut String::new());
+            }
+            Ok(ok)
+        })?;
+        if ok {
+            // The shared connection is open now, so this is quick.
+            let reach = m.check();
+            self.on_msg(Msg::Reach(alias.to_string(), reach));
+        }
+        Ok(())
+    }
+
+    /// `C`: close the connection to the machine under the cursor. Its
+    /// conversations leave the screen; the next use logs in again.
+    fn disconnect(&mut self) {
+        let Some(alias) = self.selected_machine().map(str::to_string) else {
+            self.set_status("local has no connection to close.", false);
+            return;
+        };
+        let closed = RemoteMachine::new(&alias).disconnect();
+        self.panes.remove(&alias);
+        self.loading.remove(&alias);
+        self.pane = Pane::unread(&alias);
+        self.reach.insert(
+            alias.clone(),
+            Reach::NeedsLogin("Disconnected. Press c to connect.".to_string()),
+        );
+        if closed {
+            self.set_status(&format!("Disconnected from {alias}."), false);
+        } else {
+            self.set_status(&format!("{alias} had no open connection."), false);
+        }
     }
 
     fn machines_key(&mut self, code: KeyCode) {
         let last = self.shown.len();
         let i = self.machine_list.selected().unwrap_or(0);
         match code {
-            KeyCode::Char('j') | KeyCode::Down => self.machine_list.select(Some((i + 1).min(last))),
-            KeyCode::Char('k') | KeyCode::Up => self.machine_list.select(Some(i.saturating_sub(1))),
-            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => self.switch_focus(),
+            KeyCode::Char('j') | KeyCode::Down => self.select_machine((i + 1).min(last)),
+            KeyCode::Char('k') | KeyCode::Up => self.select_machine(i.saturating_sub(1)),
             KeyCode::Char('x') => match self.selected_machine() {
                 None => self.set_status("local is always shown.", true),
                 Some(alias) => {
@@ -394,7 +636,7 @@ impl App {
                     self.set_status("Not changed, so the nickname is not saved.", true);
                     return;
                 }
-                match machines::add_include(self.machine.as_ref()) {
+                match machines::add_include(self.local.as_ref()) {
                     Ok(_) => return self.write_machine(alias, options),
                     Err(e) => {
                         self.set_status(&format!("Cannot change ~/.ssh/config: {e}"), true);
@@ -416,9 +658,9 @@ impl App {
 
     /// Write a nickname to sai.conf and show it.
     fn write_machine(&mut self, alias: String, options: Vec<String>) {
-        match machines::add_host(self.machine.as_ref(), &alias, &options) {
+        match machines::add_host(self.local.as_ref(), &alias, &options) {
             Ok(()) => {
-                self.ssh = machines::read_ssh_config(self.machine.as_ref());
+                self.ssh = machines::read_ssh_config(self.local.as_ref());
                 let note = format!("`ssh {alias}` works in your shell too.");
                 self.show_machine(alias, Some(note));
             }
@@ -429,9 +671,10 @@ impl App {
     /// Add a machine to the list and save the list.
     fn show_machine(&mut self, alias: String, note: Option<String>) {
         self.shown.push(alias.clone());
-        self.machine_list.select(Some(self.shown.len()));
+        self.check(&alias);
+        self.select_machine(self.shown.len());
         self.focus = Focus::Machines;
-        match machines::save_shown(self.machine.as_ref(), &self.shown) {
+        match machines::save_shown(self.local.as_ref(), &self.shown) {
             Ok(()) => {
                 let mut text = format!("Added {alias}.");
                 if let Some(note) = note {
@@ -444,18 +687,20 @@ impl App {
     }
 
     fn remove_machine(&mut self, alias: &str, by_sai: bool) {
-        if by_sai && let Err(e) = machines::remove_host(self.machine.as_ref(), alias) {
+        if by_sai && let Err(e) = machines::remove_host(self.local.as_ref(), alias) {
             self.set_status(
                 &format!("Cannot change ~/{}: {e}", machines::SAI_CONF),
                 true,
             );
             return;
         }
-        self.ssh = machines::read_ssh_config(self.machine.as_ref());
+        self.ssh = machines::read_ssh_config(self.local.as_ref());
+        // Show local, so the removed machine's pane is not on screen.
+        self.select_machine(0);
         self.shown.retain(|a| a != alias);
-        let i = self.machine_list.selected().unwrap_or(0);
-        self.machine_list.select(Some(i.min(self.shown.len())));
-        match machines::save_shown(self.machine.as_ref(), &self.shown) {
+        self.panes.remove(alias);
+        self.reach.remove(alias);
+        match machines::save_shown(self.local.as_ref(), &self.shown) {
             Ok(()) => self.set_status(&format!("Removed {alias}."), false),
             Err(e) => self.set_status(&format!("Cannot save the machine list: {e}"), true),
         }
@@ -463,16 +708,17 @@ impl App {
 
     /// Conversations an action works on: the selection, or the one under the cursor.
     fn targets(&self) -> Vec<Session> {
-        if !self.marked.is_empty() {
+        if !self.pane.marked.is_empty() {
             return self
+                .pane
                 .sessions
                 .iter()
-                .filter(|s| self.marked.contains(&s.file))
+                .filter(|s| self.pane.marked.contains(&s.file))
                 .cloned()
                 .collect();
         }
-        match self.rows.get(self.selected()) {
-            Some(Row::Session { index, .. }) => vec![self.sessions[*index].clone()],
+        match self.pane.rows.get(self.selected()) {
+            Some(Row::Session { index, .. }) => vec![self.pane.sessions[*index].clone()],
             _ => Vec::new(),
         }
     }
@@ -494,7 +740,7 @@ impl App {
             self.set_status(why, true);
             return;
         }
-        if action == Action::Delete || !self.marked.is_empty() {
+        if action == Action::Delete || !self.pane.marked.is_empty() {
             self.confirm = Some(Confirm { action, targets });
         } else {
             self.run_action(action, targets);
@@ -506,7 +752,7 @@ impl App {
         let mut done = 0;
         let mut failed = Vec::new();
         for s in &targets {
-            let m = self.machine.as_ref();
+            let m = self.pane.machine.as_ref();
             let result = match action {
                 Action::Archive => ops::archive(m, s),
                 Action::Restore => ops::restore(m, s),
@@ -517,7 +763,7 @@ impl App {
                 Err(e) => failed.push(format!("\"{}\": {e}", s.title)),
             }
         }
-        self.marked.clear();
+        self.pane.marked.clear();
         self.reload(&near);
         let message = match (done, failed.as_slice()) {
             (_, []) if targets.len() == 1 => format!("{}: {}", action.done(), targets[0].title),
@@ -536,8 +782,8 @@ impl App {
     /// Run `claude --resume <id>` in the project folder of the conversation
     /// under the cursor. The terminal is handed to Claude until it exits.
     fn resume(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
-        let s = match self.rows.get(self.selected()) {
-            Some(Row::Session { index, .. }) => self.sessions[*index].clone(),
+        let s = match self.pane.rows.get(self.selected()) {
+            Some(Row::Session { index, .. }) => self.pane.sessions[*index].clone(),
             _ => {
                 self.set_status("Select a conversation to resume.", true);
                 return Ok(());
@@ -547,7 +793,7 @@ impl App {
             Some("it is archived. Press u to restore it first.")
         } else if s.open {
             Some("it is already open in a running Claude.")
-        } else if self.missing.contains(&s.project_path) {
+        } else if self.pane.missing.contains(&s.project_path) {
             Some("its project folder no longer exists.")
         } else {
             None
@@ -557,15 +803,13 @@ impl App {
             return Ok(());
         }
 
-        ratatui::try_restore()?;
-        let result = std::process::Command::new("claude")
-            .arg("--resume")
-            .arg(&s.id)
-            .current_dir(&s.project_path)
-            .status();
-        enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen)?;
-        terminal.clear()?;
+        let result = with_terminal(terminal, || {
+            Ok(std::process::Command::new("claude")
+                .arg("--resume")
+                .arg(&s.id)
+                .current_dir(&s.project_path)
+                .status())
+        })?;
 
         self.reload(&s.project_path);
         match result {
@@ -581,9 +825,10 @@ impl App {
     /// Select or unselect the conversation under the cursor, or all
     /// conversations of the folder under the cursor.
     fn toggle_mark(&mut self) {
-        let files: Vec<PathBuf> = match self.rows.get(self.selected()) {
-            Some(Row::Session { index, .. }) => vec![self.sessions[*index].file.clone()],
+        let files: Vec<PathBuf> = match self.pane.rows.get(self.selected()) {
+            Some(Row::Session { index, .. }) => vec![self.pane.sessions[*index].file.clone()],
             Some(Row::Folder { path, .. }) => self
+                .pane
                 .sessions
                 .iter()
                 .filter(|s| &s.project_path == path && (self.show_archived || !s.archived))
@@ -591,14 +836,17 @@ impl App {
                 .collect(),
             None => Vec::new(),
         };
-        if files.iter().all(|f| self.marked.contains(f)) {
+        if files.iter().all(|f| self.pane.marked.contains(f)) {
             for f in &files {
-                self.marked.remove(f);
+                self.pane.marked.remove(f);
             }
         } else {
-            self.marked.extend(files);
+            self.pane.marked.extend(files);
         }
-        if matches!(self.rows.get(self.selected()), Some(Row::Session { .. })) {
+        if matches!(
+            self.pane.rows.get(self.selected()),
+            Some(Row::Session { .. })
+        ) {
             self.move_by(1);
         }
     }
@@ -606,14 +854,15 @@ impl App {
     /// Select every conversation in projects whose folder is missing.
     fn mark_missing(&mut self) {
         let files: Vec<PathBuf> = self
+            .pane
             .sessions
             .iter()
-            .filter(|s| self.missing.contains(&s.project_path))
+            .filter(|s| self.pane.missing.contains(&s.project_path))
             .filter(|s| self.show_archived || !s.archived)
             .map(|s| s.file.clone())
             .collect();
         let n = files.len();
-        self.marked.extend(files);
+        self.pane.marked.extend(files);
         self.set_status(
             &format!(
                 "Selected {n} conversation{} in projects with a missing folder.",
@@ -625,9 +874,9 @@ impl App {
 
     /// The folder under the cursor, or the project of the conversation under it.
     fn current_folder(&self) -> Option<String> {
-        match self.rows.get(self.selected())? {
+        match self.pane.rows.get(self.selected())? {
             Row::Folder { path, .. } => Some(path.clone()),
-            Row::Session { index, .. } => Some(self.sessions[*index].project_path.clone()),
+            Row::Session { index, .. } => Some(self.pane.sessions[*index].project_path.clone()),
         }
     }
 
@@ -635,13 +884,30 @@ impl App {
         self.status = Some((text.to_string(), error));
     }
 
+    /// Check the selected machine again and re-read its conversations.
+    /// A remote machine is read in the background.
+    fn refresh(&mut self) {
+        match self.selected_machine().map(str::to_string) {
+            None => {
+                let near = self.current_folder().unwrap_or_default();
+                self.reload(&near);
+                self.set_status("Refreshed.", false);
+            }
+            Some(alias) => {
+                self.pane = Pane::unread(&alias);
+                self.focus = Focus::Machines;
+                self.check(&alias);
+            }
+        }
+    }
+
     /// Read the sessions again after a change, keeping the cursor near `near`.
     fn reload(&mut self, near: &str) {
-        match claude_store::list_sessions(self.machine.as_ref()) {
+        match claude_store::list_sessions(self.pane.machine.as_ref()) {
             Ok(sessions) => {
-                self.missing = missing_projects(self.machine.as_ref(), &sessions);
-                self.sessions = sessions;
-                self.root = tree::build(&self.sessions, self.show_archived);
+                self.pane.missing = missing_projects(self.pane.machine.as_ref(), &sessions);
+                self.pane.sessions = sessions;
+                self.pane.root = tree::build(&self.pane.sessions, self.show_archived);
                 self.refresh_rows(Some(near.to_string()));
             }
             Err(e) => self.set_status(&format!("Cannot read conversations: {e}"), true),
@@ -649,31 +915,32 @@ impl App {
     }
 
     fn selected(&self) -> usize {
-        self.list.selected().unwrap_or(0)
+        self.pane.list.selected().unwrap_or(0)
     }
 
     fn move_by(&mut self, delta: isize) {
-        let last = self.rows.len().saturating_sub(1) as isize;
+        let last = self.pane.rows.len().saturating_sub(1) as isize;
         let next = (self.selected() as isize + delta).clamp(0, last);
-        self.list.select(Some(next as usize));
+        self.pane.list.select(Some(next as usize));
     }
 
     /// Rebuild the visible rows. Keep the cursor on folder `keep`, or go to the top.
     fn refresh_rows(&mut self, keep: Option<String>) {
-        self.rows = tree::rows(
-            &self.root,
+        self.pane.rows = tree::rows(
+            &self.pane.root,
             &View {
-                collapsed: &self.collapsed,
-                missing: &self.missing,
+                collapsed: &self.pane.collapsed,
+                missing: &self.pane.missing,
                 only_missing: self.only_missing,
             },
         );
         let at = keep.and_then(|path| {
-            self.rows
+            self.pane
+                .rows
                 .iter()
                 .position(|r| matches!(r, Row::Folder { path: p, .. } if *p == path))
         });
-        self.list.select(Some(at.unwrap_or(0)));
+        self.pane.list.select(Some(at.unwrap_or(0)));
     }
 
     fn expand(&mut self) {
@@ -681,29 +948,29 @@ impl App {
             path,
             expanded: false,
             ..
-        }) = self.rows.get(self.selected()).cloned()
+        }) = self.pane.rows.get(self.selected()).cloned()
         {
-            self.collapsed.remove(&path);
+            self.pane.collapsed.remove(&path);
             self.refresh_rows(Some(path));
         }
     }
 
     fn collapse(&mut self) {
         let i = self.selected();
-        match self.rows.get(i).cloned() {
+        match self.pane.rows.get(i).cloned() {
             Some(Row::Folder {
                 path,
                 expanded: true,
                 ..
             }) => {
-                self.collapsed.insert(path.clone());
+                self.pane.collapsed.insert(path.clone());
                 self.refresh_rows(Some(path));
             }
             Some(row) => {
                 // Go to the parent folder.
                 let depth = row.depth();
-                if let Some(parent) = self.rows[..i].iter().rposition(|r| r.depth() < depth) {
-                    self.list.select(Some(parent));
+                if let Some(parent) = self.pane.rows[..i].iter().rposition(|r| r.depth() < depth) {
+                    self.pane.list.select(Some(parent));
                 }
             }
             None => {}
@@ -719,7 +986,9 @@ impl App {
         .areas(f.area());
 
         self.draw_machines(f, machines);
-        if let Some(alias) = self.selected_machine() {
+        if let Some(alias) = self.selected_machine()
+            && !self.pane.loaded
+        {
             let alias = alias.to_string();
             self.draw_remote(f, &alias, tree_area, preview);
             if let Some(dialog) = &self.dialog {
@@ -731,7 +1000,7 @@ impl App {
             return;
         }
 
-        let items: Vec<ListItem> = self.rows.iter().map(|r| self.row_item(r)).collect();
+        let items: Vec<ListItem> = self.pane.rows.iter().map(|r| self.row_item(r)).collect();
         let mut filters = String::new();
         if self.only_missing {
             filters.push_str(" · missing only");
@@ -739,13 +1008,13 @@ impl App {
         if self.show_archived {
             filters.push_str(" · with archived");
         }
-        if !self.marked.is_empty() {
-            filters.push_str(&format!(" · {} selected", self.marked.len()));
+        if !self.pane.marked.is_empty() {
+            filters.push_str(&format!(" · {} selected", self.pane.marked.len()));
         }
-        let active = self.sessions.iter().filter(|s| !s.archived).count();
+        let active = self.pane.sessions.iter().filter(|s| !s.archived).count();
         let title = format!(
             " {}: {active} conversation{}{filters} · ? help ",
-            self.machine.name(),
+            self.pane.machine.name(),
             plural(active)
         );
         let mut block = Block::bordered().title(title);
@@ -756,7 +1025,7 @@ impl App {
         let tree_list = List::new(items)
             .block(block)
             .highlight_style(cursor_style(self.focus == Focus::Tree));
-        f.render_stateful_widget(tree_list, tree_area, &mut self.list);
+        f.render_stateful_widget(tree_list, tree_area, &mut self.pane.list);
 
         f.render_widget(self.preview(), preview);
 
@@ -772,13 +1041,23 @@ impl App {
     }
 
     fn draw_machines(&mut self, f: &mut ratatui::Frame, area: Rect) {
-        let mut items = vec![ListItem::new(self.machine.name().to_string())];
+        let mut items = vec![ListItem::new(Line::from(vec![
+            Span::raw("● ").fg(Color::Green),
+            Span::raw(self.local.name().to_string()),
+        ]))];
         for alias in &self.shown {
-            if self.ssh.get(alias).is_some() {
-                items.push(ListItem::new(alias.clone()));
-            } else {
-                items.push(ListItem::new(format!("✗ {alias}")).fg(Color::Red));
-            }
+            let mark = match self.reach.get(alias) {
+                _ if self.ssh.get(alias).is_none() => Span::raw("✗ ").fg(Color::Red),
+                _ if self.loading.contains(alias) => Span::raw("… ").dark_gray(),
+                Some(Reach::Online) => Span::raw("● ").fg(Color::Green),
+                Some(Reach::NeedsLogin(_)) => Span::raw("? ").fg(Color::Yellow),
+                Some(Reach::Offline(_)) => Span::raw("✗ ").fg(Color::Red),
+                Some(Reach::Checking) | None => Span::raw("… ").dark_gray(),
+            };
+            items.push(ListItem::new(Line::from(vec![
+                mark,
+                Span::raw(alias.clone()),
+            ])));
         }
         let list = List::new(items)
             .block(Block::bordered().title(" Machines "))
@@ -793,11 +1072,27 @@ impl App {
             let color = if *error { Color::Red } else { Color::Green };
             block = block.title_bottom(Line::from(format!(" {text} ")).fg(color));
         }
-        let text = vec![
-            Line::from("Browsing conversations on other machines is not built yet."),
-            Line::default(),
-            Line::from("n: add a machine · x: remove this one").dim(),
-        ];
+        let mut text = match self.reach.get(alias) {
+            _ if self.loading.contains(alias) => vec![Line::from("Reading conversations…")],
+            Some(Reach::Online) => vec![Line::from("Connected.")],
+            Some(Reach::NeedsLogin(why)) => vec![
+                Line::from("? ssh needs you to log in.").fg(Color::Yellow),
+                Line::from(why.clone()).dim(),
+                Line::default(),
+                Line::from("Press c or Enter to connect. ssh asks for the password or to accept"),
+                Line::from("the host key, and sai comes back when it is done."),
+                Line::from("The connection is kept for 10 minutes, so you log in once.").dim(),
+            ],
+            Some(Reach::Offline(why)) => vec![
+                Line::from("✗ Cannot reach this machine.").fg(Color::Red),
+                Line::from(why.clone()).dim(),
+                Line::default(),
+                Line::from("r: check again · Enter: try connecting with the terminal"),
+            ],
+            Some(Reach::Checking) | None => vec![Line::from("Checking the machine…")],
+        };
+        text.push(Line::default());
+        text.push(Line::from("n: add a machine · x: remove this one · r: check again").dim());
         f.render_widget(
             Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
             tree_area,
@@ -947,9 +1242,9 @@ impl App {
                 ListItem::new(Line::from(spans))
             }
             Row::Session { index, .. } => {
-                let s = &self.sessions[*index];
+                let s = &self.pane.sessions[*index];
                 let mut spans = vec![Span::raw(format!("{indent}  "))];
-                if self.marked.contains(&s.file) {
+                if self.pane.marked.contains(&s.file) {
                     spans.push(Span::raw("✓ ").fg(Color::Yellow).bold());
                 }
                 if s.open {
@@ -966,8 +1261,8 @@ impl App {
     }
 
     fn preview(&self) -> Paragraph<'static> {
-        let lines = match self.rows.get(self.selected()) {
-            Some(Row::Session { index, .. }) => self.session_preview(&self.sessions[*index]),
+        let lines = match self.pane.rows.get(self.selected()) {
+            Some(Row::Session { index, .. }) => self.session_preview(&self.pane.sessions[*index]),
             Some(Row::Folder {
                 path,
                 count,
@@ -1010,7 +1305,7 @@ impl App {
                 Line::from("Archived: not in claude --resume. Press u to restore.").dark_gray(),
             );
         }
-        let missing = self.missing.contains(&s.project_path);
+        let missing = self.pane.missing.contains(&s.project_path);
         let mut project = vec![Span::raw(format!("{:<10}", "project")).dim()];
         if missing {
             project.push(Span::raw("✗ ").fg(Color::Red));
@@ -1136,6 +1431,20 @@ fn missing_projects(machine: &dyn Machine, sessions: &[Session]) -> HashSet<Stri
         .filter(|p| !machine.exists(Path::new(p)))
         .map(str::to_string)
         .collect()
+}
+
+/// Give the terminal to another program, such as ssh or claude, while `run`
+/// runs, then take it back.
+fn with_terminal<T>(
+    terminal: &mut DefaultTerminal,
+    run: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    ratatui::try_restore()?;
+    let result = run();
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    terminal.clear()?;
+    result
 }
 
 /// The cursor: reversed in the column the keys act on, bold in the other.

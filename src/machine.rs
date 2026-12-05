@@ -16,6 +16,35 @@ pub struct DirEntry {
     pub modified: SystemTime,
 }
 
+/// Which lines of a file to keep, as fixed strings (like `grep -F`).
+#[derive(Debug, Clone, Default)]
+pub struct LineFilter {
+    /// Keep a line that contains any of these...
+    pub keep_any: Vec<&'static str>,
+    /// ...unless it contains any of these.
+    pub drop_any: Vec<&'static str>,
+    /// Also count the lines that contain all of these. Empty: count nothing.
+    pub count_all: Vec<&'static str>,
+}
+
+impl LineFilter {
+    pub fn keeps(&self, line: &str) -> bool {
+        self.keep_any.iter().any(|p| line.contains(p))
+            && !self.drop_any.iter().any(|p| line.contains(p))
+    }
+
+    pub fn counts(&self, line: &str) -> bool {
+        !self.count_all.is_empty() && self.count_all.iter().all(|p| line.contains(p))
+    }
+}
+
+/// The kept lines of one file, and how many lines it counted.
+#[derive(Debug, Clone, Default)]
+pub struct Filtered {
+    pub lines: String,
+    pub count: usize,
+}
+
 pub trait Machine {
     /// Display name, for example "local" or a nickname.
     fn name(&self) -> &str;
@@ -25,6 +54,10 @@ pub trait Machine {
 
     /// Read a whole file as text.
     fn read_to_string(&self, path: &Path) -> io::Result<String>;
+
+    /// Read many files through a line filter, in one go. The result has one
+    /// entry per file, in order. A file that cannot be read gives an empty entry.
+    fn filter_lines(&self, files: &[PathBuf], filter: &LineFilter) -> io::Result<Vec<Filtered>>;
 
     /// Whether a path exists. An absolute path is a path on the machine;
     /// a relative path is relative to the home folder.
@@ -98,6 +131,29 @@ impl Machine for LocalMachine {
 
     fn exists(&self, path: &Path) -> bool {
         self.abs(path).exists()
+    }
+
+    fn filter_lines(&self, files: &[PathBuf], filter: &LineFilter) -> io::Result<Vec<Filtered>> {
+        Ok(files
+            .iter()
+            .map(|f| {
+                let mut out = Filtered::default();
+                // Lossy, like grep: a bad byte must not hide the whole file.
+                let Ok(bytes) = std::fs::read(self.abs(f)) else {
+                    return out;
+                };
+                for line in String::from_utf8_lossy(&bytes).lines() {
+                    if filter.keeps(line) {
+                        out.lines.push_str(line);
+                        out.lines.push('\n');
+                    }
+                    if filter.counts(line) {
+                        out.count += 1;
+                    }
+                }
+                out
+            })
+            .collect())
     }
 
     fn write(&self, path: &Path, contents: &str) -> io::Result<()> {
@@ -174,7 +230,7 @@ fn write_private(path: &Path, contents: &str) -> io::Result<()> {
 /// Field 22 (start time) of a `/proc/<pid>/stat` line. Field 2 is the
 /// command name in parentheses and can contain spaces, so count from the
 /// last `)`.
-fn proc_start_time(stat: &str) -> Option<&str> {
+pub fn proc_start_time(stat: &str) -> Option<&str> {
     let after_name = &stat[stat.rfind(')')? + 1..];
     after_name.split_whitespace().nth(22 - 3)
 }
