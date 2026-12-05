@@ -282,3 +282,109 @@ fn open_source_is_not_transferred() {
 
     assert_eq!(server.read(&format!("{DIR}/s1.jsonl")), None);
 }
+
+fn move_run(laptop: &TempHome, server: &TempHome) -> Result<Done, OpError> {
+    let src = LocalMachine::new(laptop.path()).named("laptop");
+    let dst = LocalMachine::new(server.path()).named("server");
+    let plan = transfer::plan(&src, &session(&src), &dst, PROJECT)?;
+    transfer::execute_move(&src, &plan, &dst, false)
+}
+
+#[test]
+fn move_copies_then_archives_the_source() {
+    let laptop = home_with(&[L1, L2], SUB);
+    let server = TempHome::new();
+
+    assert_eq!(move_run(&laptop, &server).unwrap(), Done::Copied);
+
+    assert_eq!(
+        server.read(&format!("{DIR}/s1.jsonl")),
+        Some(conv(&[L1, L2]))
+    );
+    assert_eq!(
+        server
+            .read(&format!("{DIR}/s1/subagents/agent-1.jsonl"))
+            .as_deref(),
+        Some(SUB)
+    );
+    // The source is archived, whole, not deleted.
+    assert_eq!(laptop.read(&format!("{DIR}/s1.jsonl")), None);
+    assert_eq!(
+        laptop.read(&format!("{ARCHIVE}/s1.jsonl")),
+        Some(conv(&[L1, L2]))
+    );
+    assert_eq!(
+        laptop
+            .read(&format!("{ARCHIVE}/s1/subagents/agent-1.jsonl"))
+            .as_deref(),
+        Some(SUB)
+    );
+}
+
+#[test]
+fn move_keeps_the_source_when_the_copy_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let laptop = home_with(&[L1, L2], SUB);
+    let server = TempHome::new();
+    // The target project folder cannot be written to.
+    let dir = server.path().join(DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let result = move_run(&laptop, &server);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result.is_err());
+
+    assert_eq!(
+        laptop.read(&format!("{DIR}/s1.jsonl")),
+        Some(conv(&[L1, L2]))
+    );
+    assert_eq!(laptop.read(&format!("{ARCHIVE}/s1.jsonl")), None);
+}
+
+#[test]
+fn move_keeps_the_source_when_the_target_is_open() {
+    let laptop = home_with(&[L1, L2, L3], SUB);
+    let server = home_with(&[L1, L2], SUB);
+    open_s1(&server);
+
+    assert!(matches!(move_run(&laptop, &server), Err(OpError::Open)));
+
+    assert_eq!(
+        laptop.read(&format!("{DIR}/s1.jsonl")),
+        Some(conv(&[L1, L2, L3]))
+    );
+    assert_eq!(laptop.read(&format!("{ARCHIVE}/s1.jsonl")), None);
+}
+
+#[test]
+fn move_of_a_diverged_copy_keeps_both_then_archives_the_source() {
+    let laptop = home_with(&[L1, L2, L3], SUB);
+    let server = home_with(&[L1, L2, OTHER], SUB);
+
+    let Done::KeptBoth(id) = move_run(&laptop, &server).unwrap() else {
+        panic!("expected keep both");
+    };
+    let copy = server.read(&format!("{DIR}/{id}.jsonl")).unwrap();
+    assert!(copy.contains("sai-movefrom-laptop-first question"));
+    assert_eq!(laptop.read(&format!("{DIR}/s1.jsonl")), None);
+    assert_eq!(
+        laptop.read(&format!("{ARCHIVE}/s1.jsonl")),
+        Some(conv(&[L1, L2, L3]))
+    );
+}
+
+#[test]
+fn move_into_its_own_folder_does_nothing() {
+    let laptop = home_with(&[L1, L2], SUB);
+    let m = LocalMachine::new(laptop.path());
+    let plan = transfer::plan(&m, &session(&m), &m, PROJECT).unwrap();
+
+    assert!(transfer::execute_move(&m, &plan, &m, false).is_err());
+
+    assert_eq!(
+        laptop.read(&format!("{DIR}/s1.jsonl")),
+        Some(conv(&[L1, L2]))
+    );
+    assert_eq!(laptop.read(&format!("{ARCHIVE}/s1.jsonl")), None);
+}

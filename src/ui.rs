@@ -15,11 +15,11 @@ use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, SystemTime};
 
@@ -51,7 +51,7 @@ const HELP: &[(&str, &str)] = &[
     ("d", "delete for good, after a confirmation"),
     (
         "t",
-        "transfer: pick a project folder, then confirm the plan",
+        "transfer: pick a machine and folder, then y copy or m move",
     ),
     ("A", "show or hide archived conversations"),
     ("?", "show or hide this help"),
@@ -144,6 +144,11 @@ struct Confirm {
 /// A transfer being set up: the target folder browser, then the plan.
 struct Transfer {
     sessions: Vec<Session>,
+    /// The machines to choose from: `local`, then the shown machines.
+    machines: Vec<String>,
+    machine_list: ListState,
+    /// The chosen target machine. `None` while choosing it.
+    target: Option<Arc<dyn Machine>>,
     /// The folder shown in the browser, an absolute path on the target.
     folder: String,
     /// Its subfolders.
@@ -155,7 +160,7 @@ struct Transfer {
 
 /// One machine's conversations and tree.
 struct Pane {
-    machine: Rc<dyn Machine>,
+    machine: Arc<dyn Machine>,
     /// The conversations have been read. A remote machine starts unread.
     loaded: bool,
     sessions: Vec<Session>,
@@ -170,7 +175,7 @@ struct Pane {
 
 impl Pane {
     fn new(
-        machine: Rc<dyn Machine>,
+        machine: Arc<dyn Machine>,
         sessions: Vec<Session>,
         missing: HashSet<String>,
         show_archived: bool,
@@ -193,7 +198,7 @@ impl Pane {
     /// A remote machine not read yet.
     fn unread(alias: &str) -> Self {
         let mut pane = Self::new(
-            Rc::new(RemoteMachine::new(alias)),
+            Arc::new(RemoteMachine::new(alias)),
             Vec::new(),
             HashSet::new(),
             false,
@@ -207,11 +212,34 @@ impl Pane {
 enum Msg {
     Reach(String, Reach),
     Loaded(String, Result<(Vec<Session>, HashSet<String>), String>),
+    /// How far a running transfer is.
+    Progress(Progress),
+    /// A transfer finished: each conversation's title and result.
+    Transferred {
+        results: Vec<(String, Result<Done, String>)>,
+        target: String,
+        move_it: bool,
+    },
+}
+
+/// A running transfer, for the progress bar.
+#[derive(Clone)]
+struct Progress {
+    move_it: bool,
+    /// Which conversation, counted from 1, of how many.
+    index: usize,
+    count: usize,
+    title: String,
+    /// Bytes copied so far, of all conversations.
+    done: u64,
+    total: u64,
 }
 
 pub struct App {
     confirm: Option<Confirm>,
     transfer: Option<Transfer>,
+    /// A transfer running in the background. Keys wait until it is done.
+    busy: Option<Progress>,
     dialog: Option<Dialog>,
     focus: Focus,
     /// The ssh config, and the machines shown besides `local`.
@@ -220,7 +248,7 @@ pub struct App {
     /// Cursor in the machines column. 0 is `local`.
     machine_list: ListState,
     /// This computer: its ssh config and sai settings.
-    local: Rc<dyn Machine>,
+    local: Arc<dyn Machine>,
     /// The selected machine.
     pane: Pane,
     /// The other machines that have been opened, by name.
@@ -240,7 +268,7 @@ pub struct App {
 
 impl App {
     pub fn new(machine: Box<dyn Machine>, sessions: Vec<Session>) -> Self {
-        let local: Rc<dyn Machine> = Rc::from(machine);
+        let local: Arc<dyn Machine> = Arc::from(machine);
         let missing = missing_projects(local.as_ref(), &sessions);
         let ssh = machines::read_ssh_config(local.as_ref());
         let shown = machines::load_shown(local.as_ref());
@@ -248,6 +276,7 @@ impl App {
         let mut app = Self {
             confirm: None,
             transfer: None,
+            busy: None,
             dialog: None,
             focus: Focus::Tree,
             ssh,
@@ -285,7 +314,7 @@ impl App {
             let Event::Key(key) = event::read()? else {
                 continue;
             };
-            if key.kind != KeyEventKind::Press {
+            if key.kind != KeyEventKind::Press || self.busy.is_some() {
                 continue;
             }
             if self.help {
@@ -414,7 +443,7 @@ impl App {
                 }
                 let pane = match result {
                     Ok((sessions, missing)) => Pane::new(
-                        Rc::new(RemoteMachine::new(&alias)),
+                        Arc::new(RemoteMachine::new(&alias)),
                         sessions,
                         missing,
                         self.show_archived,
@@ -430,6 +459,15 @@ impl App {
                 } else {
                     self.panes.insert(alias, pane);
                 }
+            }
+            Msg::Progress(p) => self.busy = Some(p),
+            Msg::Transferred {
+                results,
+                target,
+                move_it,
+            } => {
+                self.busy = None;
+                self.transferred(results, &target, move_it);
             }
         }
     }
@@ -1113,17 +1151,52 @@ impl App {
     }
 
     /// Start a transfer of the selection, or of the conversation under the
-    /// cursor. The browser opens at their project folder, or the nearest
-    /// folder above it that exists.
+    /// cursor: first choose the target machine.
     fn start_transfer(&mut self) {
         let sessions: Vec<Session> = self.targets().into_iter().filter(|s| !s.archived).collect();
-        let Some(first) = sessions.first() else {
+        if sessions.is_empty() {
             self.set_status("Select a conversation that is not archived first.", true);
             return;
+        }
+        let mut machines = vec!["local".to_string()];
+        machines.extend(self.shown.iter().cloned());
+        let here = machines
+            .iter()
+            .position(|m| m == self.pane.machine.name())
+            .unwrap_or(0);
+        self.transfer = Some(Transfer {
+            sessions,
+            machines,
+            machine_list: ListState::default().with_selected(Some(here)),
+            target: None,
+            folder: String::new(),
+            entries: Vec::new(),
+            list: ListState::default(),
+            plans: None,
+        });
+    }
+
+    /// Open the folder browser on the chosen machine, at the project folder
+    /// of the first conversation, or the nearest folder above it that exists.
+    fn choose_target(&mut self, t: &mut Transfer) {
+        let i = t.machine_list.selected().unwrap_or(0);
+        let name = t.machines[i].clone();
+        let target: Arc<dyn Machine> = if name == self.pane.machine.name() {
+            self.pane.machine.clone()
+        } else if name == "local" {
+            self.local.clone()
+        } else if self.reach.get(&name) == Some(&Reach::Online) {
+            Arc::new(RemoteMachine::new(&name))
+        } else {
+            self.set_status(
+                &format!("Connect to {name} first: c in the machines column."),
+                true,
+            );
+            return;
         };
-        let project = first.project_path.clone();
+        let project = t.sessions[0].project_path.clone();
         let mut folder = Path::new(&project);
-        while !folder.is_absolute() || !self.pane.machine.exists(folder) {
+        while !folder.is_absolute() || !target.exists(folder) {
             match folder.parent() {
                 Some(parent) => folder = parent,
                 None => {
@@ -1132,20 +1205,17 @@ impl App {
                 }
             }
         }
-        let mut t = Transfer {
-            folder: folder.to_string_lossy().into_owned(),
-            sessions,
-            entries: Vec::new(),
-            list: ListState::default(),
-            plans: None,
-        };
-        self.browse(&mut t, None);
-        self.transfer = Some(t);
+        t.folder = folder.to_string_lossy().into_owned();
+        t.target = Some(target);
+        self.browse(t, None);
     }
 
     /// List the browser's folder, with the cursor on `select` if given.
     fn browse(&mut self, t: &mut Transfer, select: Option<&str>) {
-        match self.pane.machine.list_dir(Path::new(&t.folder)) {
+        let Some(target) = t.target.clone() else {
+            return;
+        };
+        match target.list_dir(Path::new(&t.folder)) {
             Ok(entries) => {
                 let mut names: Vec<String> = entries
                     .into_iter()
@@ -1168,16 +1238,38 @@ impl App {
 
     fn transfer_key(&mut self, mut t: Transfer, code: KeyCode) {
         if let Some(plans) = t.plans.take() {
-            if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
-                self.run_transfer(plans);
-            } else {
-                self.set_status("Transfer cancelled.", false);
+            let target = t.target.clone().expect("a plan has a target");
+            match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.run_transfer(plans, target, false),
+                KeyCode::Char('m') | KeyCode::Char('M') => self.run_transfer(plans, target, true),
+                _ => self.set_status("Transfer cancelled.", false),
             }
+            return;
+        }
+        if t.target.is_none() {
+            let i = t.machine_list.selected().unwrap_or(0);
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.set_status("Transfer cancelled.", false);
+                    return;
+                }
+                KeyCode::Char('j') | KeyCode::Down if i + 1 < t.machines.len() => {
+                    t.machine_list.select(Some(i + 1))
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    t.machine_list.select(Some(i.saturating_sub(1)))
+                }
+                KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => self.choose_target(&mut t),
+                _ => {}
+            }
+            self.transfer = Some(t);
             return;
         }
         let i = t.list.selected().unwrap_or(0);
         match code {
-            KeyCode::Esc | KeyCode::Char('q') => {
+            // Back to choosing the machine.
+            KeyCode::Esc => t.target = None,
+            KeyCode::Char('q') => {
                 self.set_status("Transfer cancelled.", false);
                 return;
             }
@@ -1203,13 +1295,15 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                let m = self.pane.machine.as_ref();
+                let source = self.pane.machine.clone();
+                let target = t.target.clone().expect("browsing has a target");
                 t.plans = Some(
                     t.sessions
                         .iter()
                         .map(|s| {
                             let plan =
-                                transfer::plan(m, s, m, &t.folder).map_err(|e| e.to_string());
+                                transfer::plan(source.as_ref(), s, target.as_ref(), &t.folder)
+                                    .map_err(|e| e.to_string());
                             (s.clone(), plan)
                         })
                         .collect(),
@@ -1220,23 +1314,80 @@ impl App {
         self.transfer = Some(t);
     }
 
-    /// Carry out a confirmed plan. The user saw any "older" warning in it.
-    fn run_transfer(&mut self, plans: Vec<(Session, Result<Plan, String>)>) {
-        let m = self.pane.machine.clone();
-        let mut done = Vec::new();
-        let mut failed = Vec::new();
-        for (s, plan) in &plans {
-            let result = match plan {
-                Ok(plan) => {
-                    transfer::execute(m.as_ref(), plan, m.as_ref(), true).map_err(|e| e.to_string())
-                }
-                Err(e) => Err(e.clone()),
-            };
-            match result {
-                Ok(d) => done.push(d),
-                Err(e) => failed.push(format!("\"{}\": {e}", s.title)),
+    /// Carry out a confirmed plan, as a copy or a move, in the background,
+    /// with a progress bar. The user saw any "older" warning in the plan.
+    fn run_transfer(
+        &mut self,
+        plans: Vec<(Session, Result<Plan, String>)>,
+        target: Arc<dyn Machine>,
+        move_it: bool,
+    ) {
+        let source = self.pane.machine.clone();
+        let tx = self.tx.clone();
+        let count = plans.len();
+        let first = Progress {
+            move_it,
+            index: 1,
+            count,
+            title: plans[0].0.title.clone(),
+            done: 0,
+            total: 0,
+        };
+        self.busy = Some(first.clone());
+        std::thread::spawn(move || {
+            let (source, target) = (source.as_ref(), target.as_ref());
+            let total = plans
+                .iter()
+                .filter(|(_, p)| p.is_ok())
+                .map(|(s, _)| transfer::transfer_size(source, s))
+                .sum();
+            let done = std::cell::Cell::new(0u64);
+            let mut results = Vec::new();
+            for (i, (s, plan)) in plans.iter().enumerate() {
+                let progress = |done: u64| Progress {
+                    index: i + 1,
+                    title: s.title.clone(),
+                    done,
+                    total,
+                    ..first.clone()
+                };
+                let _ = tx.send(Msg::Progress(progress(done.get())));
+                let on_bytes = |n: u64| {
+                    done.set(done.get() + n);
+                    let _ = tx.send(Msg::Progress(progress(done.get())));
+                };
+                let result = match plan {
+                    Ok(p) if move_it => {
+                        transfer::execute_move_with(source, p, target, true, &on_bytes)
+                    }
+                    Ok(p) => transfer::execute_with(source, p, target, true, &on_bytes),
+                    Err(e) => Err(ops::OpError::Io(io::Error::other(e.clone()))),
+                };
+                results.push((s.title.clone(), result.map_err(|e| e.to_string())));
             }
-        }
+            let _ = tx.send(Msg::Transferred {
+                results,
+                target: target.name().to_string(),
+                move_it,
+            });
+        });
+    }
+
+    /// Report a finished transfer and read the changed machines again.
+    fn transferred(
+        &mut self,
+        results: Vec<(String, Result<Done, String>)>,
+        target: &str,
+        move_it: bool,
+    ) {
+        let done: Vec<&Done> = results
+            .iter()
+            .filter_map(|(_, r)| r.as_ref().ok())
+            .collect();
+        let failed: Vec<String> = results
+            .iter()
+            .filter_map(|(title, r)| r.as_ref().err().map(|e| format!("\"{title}\": {e}")))
+            .collect();
         let count = |f: fn(&Done) -> bool| done.iter().filter(|d| f(d)).count();
         let mut parts = Vec::new();
         for (n, what) in [
@@ -1249,9 +1400,12 @@ impl App {
                 parts.push(format!("{n} {what}"));
             }
         }
-        let mut message = format!("Transfer: {}.", parts.join(", "));
+        let verb = if move_it { "Move" } else { "Transfer" };
+        let mut message = format!("{verb} to {target}: {}.", parts.join(", "));
         if parts.is_empty() {
             message = "Nothing transferred.".to_string();
+        } else if move_it {
+            message.push_str(" Originals archived.");
         }
         if let Some(first) = failed.first() {
             message.push_str(&format!(" {} failed. First: {first}", failed.len()));
@@ -1259,7 +1413,25 @@ impl App {
         self.pane.marked.clear();
         let near = self.current_folder().unwrap_or_default();
         self.reload(&near);
+        self.forget_target(target);
         self.set_status(&message, !failed.is_empty());
+    }
+
+    /// After a transfer, the target machine's list is out of date. A remote
+    /// machine is read again when it is next shown; `local` is read now.
+    fn forget_target(&mut self, name: &str) {
+        if name == self.pane.machine.name() {
+            return;
+        }
+        if name != "local" {
+            self.panes.remove(name);
+            return;
+        }
+        if let Ok(sessions) = claude_store::list_sessions(self.local.as_ref()) {
+            let missing = missing_projects(self.local.as_ref(), &sessions);
+            let pane = Pane::new(self.local.clone(), sessions, missing, self.show_archived);
+            self.panes.insert(name.to_string(), pane);
+        }
     }
 
     /// The folder under the cursor, or the project of the conversation under it.
@@ -1417,18 +1589,24 @@ impl App {
             .highlight_style(cursor_style(self.focus == Focus::Tree));
         f.render_stateful_widget(tree_list, tree_area, &mut self.pane.list);
 
+        let marks: Vec<Span<'static>> = match &self.transfer {
+            Some(t) => t.machines.iter().map(|m| self.machine_mark(m)).collect(),
+            None => Vec::new(),
+        };
         match &mut self.transfer {
-            Some(t) => draw_browser(f, t, self.pane.machine.name(), preview),
+            Some(t) if t.target.is_none() => draw_machine_choice(f, t, marks, preview),
+            Some(t) => draw_browser(f, t, preview),
             None => f.render_widget(self.preview(), preview),
         }
 
         if let Some(Transfer {
             plans: Some(plans),
             folder,
+            target: Some(target),
             ..
         }) = &self.transfer
         {
-            draw_plan(f, plans, self.pane.machine.name(), folder);
+            draw_plan(f, plans, target.name(), folder);
         }
         if let Some(confirm) = &self.confirm {
             draw_confirm(f, confirm);
@@ -1439,6 +1617,22 @@ impl App {
         if self.help {
             self.draw_help(f);
         }
+        if let Some(p) = &self.busy {
+            draw_progress(f, p);
+        }
+    }
+
+    /// `●` connected, `?` needs login, `✗` cannot reach, `…` checking.
+    fn machine_mark(&self, alias: &str) -> Span<'static> {
+        match self.reach.get(alias) {
+            _ if alias == "local" => Span::raw("● ").fg(Color::Green),
+            _ if self.ssh.get(alias).is_none() => Span::raw("✗ ").fg(Color::Red),
+            _ if self.loading.contains(alias) => Span::raw("… ").dark_gray(),
+            Some(Reach::Online) => Span::raw("● ").fg(Color::Green),
+            Some(Reach::NeedsLogin(_)) => Span::raw("? ").fg(Color::Yellow),
+            Some(Reach::Offline(_)) => Span::raw("✗ ").fg(Color::Red),
+            Some(Reach::Checking) | None => Span::raw("… ").dark_gray(),
+        }
     }
 
     fn draw_machines(&mut self, f: &mut ratatui::Frame, area: Rect) {
@@ -1447,16 +1641,8 @@ impl App {
             Span::raw(self.local.name().to_string()),
         ]))];
         for alias in &self.shown {
-            let mark = match self.reach.get(alias) {
-                _ if self.ssh.get(alias).is_none() => Span::raw("✗ ").fg(Color::Red),
-                _ if self.loading.contains(alias) => Span::raw("… ").dark_gray(),
-                Some(Reach::Online) => Span::raw("● ").fg(Color::Green),
-                Some(Reach::NeedsLogin(_)) => Span::raw("? ").fg(Color::Yellow),
-                Some(Reach::Offline(_)) => Span::raw("✗ ").fg(Color::Red),
-                Some(Reach::Checking) | None => Span::raw("… ").dark_gray(),
-            };
             items.push(ListItem::new(Line::from(vec![
-                mark,
+                self.machine_mark(alias),
                 Span::raw(alias.clone()),
             ])));
         }
@@ -1871,15 +2057,91 @@ fn draw_confirm(f: &mut ratatui::Frame, confirm: &Confirm) {
     );
 }
 
-/// The target folder browser, in place of the preview.
-fn draw_browser(f: &mut ratatui::Frame, t: &mut Transfer, machine: &str, area: Rect) {
-    let n = t.sessions.len();
-    let [head, body] = Layout::vertical([Constraint::Length(5), Constraint::Fill(1)]).areas(area);
-    let what = if n == 1 {
-        format!("\"{}\"", t.sessions[0].title)
+/// The progress bar of a running transfer.
+fn draw_progress(f: &mut ratatui::Frame, p: &Progress) {
+    let area = f.area();
+    let rect = centered(area, area.width.saturating_sub(8).min(80), 7);
+    let verb = if p.move_it { "Moving" } else { "Copying" };
+    let ratio = if p.total == 0 {
+        0.0
     } else {
-        format!("{n} conversations")
+        (p.done as f64 / p.total as f64).min(1.0)
     };
+    let [text, bar] = Layout::vertical([Constraint::Length(2), Constraint::Length(1)])
+        .areas(rect.inner(ratatui::layout::Margin::new(1, 1)));
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Block::bordered()
+            .title(format!(" {verb} "))
+            .title_bottom(" please wait "),
+        rect,
+    );
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(format!("{} of {}", p.index, p.count)),
+            Line::from(format!("\"{}\"", p.title)).bold(),
+        ]),
+        text,
+    );
+    f.render_widget(
+        Gauge::default()
+            .ratio(ratio)
+            .label(format!("{} of {}", size(p.done), size(p.total)))
+            .gauge_style(Style::default().fg(Color::Cyan)),
+        bar,
+    );
+}
+
+/// What a transfer is of, for headings.
+fn transfer_what(t: &Transfer) -> String {
+    match t.sessions.as_slice() {
+        [one] => format!("\"{}\"", one.title),
+        many => format!("{} conversations", many.len()),
+    }
+}
+
+/// Choosing the target machine, in place of the preview.
+fn draw_machine_choice(
+    f: &mut ratatui::Frame,
+    t: &mut Transfer,
+    marks: Vec<Span<'static>>,
+    area: Rect,
+) {
+    let [head, body] = Layout::vertical([Constraint::Length(5), Constraint::Fill(1)]).areas(area);
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(format!("Transfer {}", transfer_what(t))),
+            Line::from("to which machine?").bold().fg(Color::Cyan),
+        ])
+        .wrap(Wrap { trim: false })
+        .block(Block::bordered().title(" Transfer ")),
+        head,
+    );
+    let items: Vec<ListItem> = t
+        .machines
+        .iter()
+        .zip(marks)
+        .map(|(m, mark)| ListItem::new(Line::from(vec![mark, Span::raw(m.clone())])))
+        .collect();
+    let list = List::new(items)
+        .block(
+            Block::bordered()
+                .title(" Machines ")
+                .title_bottom(" Enter choose · Esc cancel "),
+        )
+        .highlight_style(cursor_style(true));
+    f.render_stateful_widget(list, body, &mut t.machine_list);
+}
+
+/// The target folder browser, in place of the preview.
+fn draw_browser(f: &mut ratatui::Frame, t: &mut Transfer, area: Rect) {
+    let machine = t
+        .target
+        .as_ref()
+        .map(|m| m.name().to_string())
+        .unwrap_or_default();
+    let [head, body] = Layout::vertical([Constraint::Length(5), Constraint::Fill(1)]).areas(area);
+    let what = transfer_what(t);
     f.render_widget(
         Paragraph::new(vec![
             Line::from(format!("Transfer {what} into:")),
@@ -1900,7 +2162,7 @@ fn draw_browser(f: &mut ratatui::Frame, t: &mut Transfer, machine: &str, area: R
         .block(
             Block::bordered()
                 .title(" Folders ")
-                .title_bottom(" l open · h up · Enter: into the folder above · Esc cancel "),
+                .title_bottom(" l open · h up · Enter: into the folder above · Esc back "),
         )
         .highlight_style(cursor_style(true));
     f.render_stateful_widget(list, body, &mut t.list);
@@ -1959,9 +2221,9 @@ fn draw_plan(
         lines.push(Line::from(format!("…and {} more", plans.len() - shown)).dim());
     }
     let bottom = if older {
-        " y: yes, also replace newer copies · any other key: cancel "
+        " y: copy · m: move (archive the originals after) · also replaces newer copies · other key: cancel "
     } else {
-        " y: yes · any other key: cancel "
+        " y: copy · m: move (archive the originals after) · any other key: cancel "
     };
     f.render_widget(Clear, rect);
     f.render_widget(

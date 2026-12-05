@@ -151,6 +151,17 @@ pub fn execute(
     target: &dyn Machine,
     replace_older: bool,
 ) -> Result<Done, OpError> {
+    execute_with(source, planned, target, replace_older, &|_| {})
+}
+
+/// `execute`, calling `on_bytes` with the size of each file as it lands.
+pub fn execute_with(
+    source: &dyn Machine,
+    planned: &Plan,
+    target: &dyn Machine,
+    replace_older: bool,
+    on_bytes: &dyn Fn(u64),
+) -> Result<Done, OpError> {
     let (plan, bytes) = decide(source, &planned.session, target, &planned.target_project)?;
     if plan.verdict != planned.verdict {
         return Err(OpError::WrongState("it changed since the plan; try again"));
@@ -166,19 +177,82 @@ pub fn execute(
                 ));
             }
             // The file last: the conversation appears only when it is complete.
-            copy_tree(source, &session.sidecar(), target, &sidecar_to, None)?;
+            copy_tree(
+                source,
+                &session.sidecar(),
+                target,
+                &sidecar_to,
+                None,
+                on_bytes,
+            )?;
             target.write_bytes(&plan.target_file, &bytes)?;
+            on_bytes(bytes.len() as u64);
             Ok(Done::Copied)
         }
         Verdict::Older if !replace_older => Err(OpError::WrongState(
             "the target has a newer copy; confirm to replace it",
         )),
         Verdict::Newer | Verdict::Older => {
-            replace(source, &plan, &bytes, target)?;
+            replace(source, &plan, &bytes, target, on_bytes)?;
             Ok(Done::Replaced)
         }
-        Verdict::Diverged => keep_both(source, &plan, &bytes, target).map(Done::KeptBoth),
+        Verdict::Diverged => keep_both(source, &plan, &bytes, target, on_bytes).map(Done::KeptBoth),
     }
+}
+
+/// Move: carry out the plan as a copy, check that the target holds every
+/// line of the source, then archive the source. If the copy is not
+/// complete, the source is left where it is.
+pub fn execute_move(
+    source: &dyn Machine,
+    planned: &Plan,
+    target: &dyn Machine,
+    replace_older: bool,
+) -> Result<Done, OpError> {
+    execute_move_with(source, planned, target, replace_older, &|_| {})
+}
+
+/// `execute_move`, calling `on_bytes` with the size of each file as it lands.
+pub fn execute_move_with(
+    source: &dyn Machine,
+    planned: &Plan,
+    target: &dyn Machine,
+    replace_older: bool,
+    on_bytes: &dyn Fn(u64),
+) -> Result<Done, OpError> {
+    let session = &planned.session;
+    if source.name() == target.name() && planned.target_file == session.file {
+        return Err(OpError::WrongState("it is already in that folder"));
+    }
+    let done = execute_with(source, planned, target, replace_older, on_bytes)?;
+    let mut expected = source.read(&session.file)?;
+    let target_file = match &done {
+        Done::KeptBoth(id) => {
+            expected = replace_all(
+                &expected,
+                format!(r#""sessionId":"{}""#, session.id).as_bytes(),
+                format!(r#""sessionId":"{id}""#).as_bytes(),
+            );
+            planned.target_file.with_file_name(format!("{id}.jsonl"))
+        }
+        _ => planned.target_file.clone(),
+    };
+    let landed = target.read(&target_file)?;
+    // Every source line, in order, at the start of the target.
+    if !matches!(
+        compare(&expected, &landed),
+        Verdict::Identical | Verdict::Older
+    ) {
+        return Err(OpError::WrongState(
+            "the copy on the target is not complete; the original was kept",
+        ));
+    }
+    crate::ops::archive(source, session).map_err(|e| {
+        OpError::Io(io::Error::other(format!(
+            "copied, but the original was not archived: {e}"
+        )))
+    })?;
+    Ok(done)
 }
 
 /// Put the source next to the target first, then archive the target, then
@@ -188,6 +262,7 @@ fn replace(
     plan: &Plan,
     bytes: &[u8],
     target: &dyn Machine,
+    on_bytes: &dyn Fn(u64),
 ) -> Result<(), OpError> {
     let id = &plan.session.id;
     let file = &plan.target_file;
@@ -200,8 +275,16 @@ fn replace(
             target.remove(path)?;
         }
     }
-    let staged = copy_tree(source, &plan.session.sidecar(), target, &sidecar_in, None)
-        .and_then(|()| target.write_bytes(&file_in, bytes));
+    let staged = copy_tree(
+        source,
+        &plan.session.sidecar(),
+        target,
+        &sidecar_in,
+        None,
+        on_bytes,
+    )
+    .and_then(|()| target.write_bytes(&file_in, bytes))
+    .map(|()| on_bytes(bytes.len() as u64));
     let archived = staged.map_err(OpError::from).and_then(|()| {
         // An archived copy here holds no line the target lacks (checked in
         // the plan), so it can go.
@@ -237,6 +320,7 @@ fn keep_both(
     plan: &Plan,
     bytes: &[u8],
     target: &dyn Machine,
+    on_bytes: &dyn Fn(u64),
 ) -> Result<String, OpError> {
     let session = &plan.session;
     let new_id = new_session_id()?;
@@ -272,8 +356,16 @@ fn keep_both(
     );
     out.push(b'\n');
     let rewrite = (ids.0.as_bytes(), ids.1.as_bytes());
-    copy_tree(source, &session.sidecar(), target, &sidecar, Some(rewrite))?;
+    copy_tree(
+        source,
+        &session.sidecar(),
+        target,
+        &sidecar,
+        Some(rewrite),
+        on_bytes,
+    )?;
     target.write_bytes(&file, &out)?;
+    on_bytes(bytes.len() as u64);
     Ok(new_id)
 }
 
@@ -294,6 +386,7 @@ fn copy_tree(
     target: &dyn Machine,
     to: &Path,
     rewrite: Option<(&[u8], &[u8])>,
+    on_bytes: &dyn Fn(u64),
 ) -> io::Result<()> {
     if !source.exists(from) {
         return Ok(());
@@ -301,7 +394,7 @@ fn copy_tree(
     for entry in source.list_dir(from)? {
         let (from, to) = (from.join(&entry.name), to.join(&entry.name));
         if entry.is_dir {
-            copy_tree(source, &from, target, &to, rewrite)?;
+            copy_tree(source, &from, target, &to, rewrite, on_bytes)?;
             continue;
         }
         let bytes = source.read(&from)?;
@@ -311,8 +404,27 @@ fn copy_tree(
             }
             _ => target.write_bytes(&to, &bytes)?,
         }
+        on_bytes(bytes.len() as u64);
     }
     Ok(())
+}
+
+/// How many bytes transferring `session` copies: its file and sidecar folder.
+pub fn transfer_size(source: &dyn Machine, session: &Session) -> u64 {
+    fn tree(m: &dyn Machine, dir: &Path) -> u64 {
+        m.list_dir(dir)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| {
+                if e.is_dir {
+                    tree(m, &dir.join(&e.name))
+                } else {
+                    e.size
+                }
+            })
+            .sum()
+    }
+    session.size + tree(source, &session.sidecar())
 }
 
 fn replace_all(bytes: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {

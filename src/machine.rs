@@ -45,7 +45,7 @@ pub struct Filtered {
     pub count: usize,
 }
 
-pub trait Machine {
+pub trait Machine: Send + Sync {
     /// Display name, for example "local" or a nickname.
     fn name(&self) -> &str;
 
@@ -104,6 +104,13 @@ impl LocalMachine {
             name: "local".to_string(),
             home: home.into(),
         }
+    }
+
+    /// The same machine under another display name. Tests use it to tell
+    /// two fake machines apart.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
     }
 
     fn abs(&self, path: &Path) -> PathBuf {
