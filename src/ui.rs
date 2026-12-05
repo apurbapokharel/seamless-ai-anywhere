@@ -317,12 +317,6 @@ impl App {
                     self.switch_focus(terminal)?
                 }
                 _ if self.focus == Focus::Machines => self.machines_key(key.code),
-                // Changing another machine comes with remote actions.
-                KeyCode::Enter | KeyCode::Char('a' | 'u' | 'd') if self.pane_is_remote() => self
-                    .set_status(
-                        "Resume, archive and delete on other machines are not built yet.",
-                        true,
-                    ),
                 KeyCode::Enter => self.resume(terminal)?,
                 KeyCode::Char(' ') => self.toggle_mark(),
                 KeyCode::Char('M') => self.mark_missing(),
@@ -350,10 +344,6 @@ impl App {
                 _ => {}
             }
         }
-    }
-
-    fn pane_is_remote(&self) -> bool {
-        self.selected_machine().is_some()
     }
 
     /// Check a remote machine in the background.
@@ -985,6 +975,9 @@ impl App {
             return Ok(());
         }
 
+        if let Some(alias) = self.selected_machine().map(str::to_string) {
+            return self.resume_remote(terminal, &alias, &s);
+        }
         let result = with_terminal(terminal, || {
             Ok(std::process::Command::new("claude")
                 .arg("--resume")
@@ -1000,6 +993,47 @@ impl App {
             }
             Ok(status) => self.set_status(&format!("Claude exited with {status}."), true),
             Err(e) => self.set_status(&format!("Cannot start claude: {e}"), true),
+        }
+        Ok(())
+    }
+
+    /// Resume on a remote machine over `ssh -t`.
+    fn resume_remote(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        alias: &str,
+        s: &Session,
+    ) -> io::Result<()> {
+        let m = RemoteMachine::new(alias);
+        let code = with_terminal(terminal, || {
+            println!("sai: claude --resume on {alias}…");
+            let code = m.resume(&s.project_path, &s.id);
+            let why = match &code {
+                Ok(Some(0)) => None,
+                Ok(Some(127)) => Some(format!(
+                    "claude was not found on {alias}. Is it installed and on the login PATH?"
+                )),
+                Ok(Some(255)) => Some(format!("ssh to {alias} failed.")),
+                Ok(_) => None,
+                Err(e) => Some(format!("cannot run ssh: {e}")),
+            };
+            if let Some(why) = why {
+                println!("\nsai: {why} Press Enter to go back.");
+                let _ = io::stdin().read_line(&mut String::new());
+            }
+            Ok(code)
+        })?;
+        self.reload(&s.project_path);
+        match code {
+            Ok(Some(0)) => {
+                self.set_status(&format!("Back from Claude on {alias}: {}", s.title), false)
+            }
+            Ok(Some(127)) => self.set_status(&format!("claude was not found on {alias}."), true),
+            Ok(Some(c)) => {
+                self.set_status(&format!("Claude on {alias} exited with code {c}."), true)
+            }
+            Ok(None) => self.set_status("Claude was stopped by a signal.", true),
+            Err(e) => self.set_status(&format!("Cannot run ssh: {e}"), true),
         }
         Ok(())
     }
@@ -1559,8 +1593,17 @@ impl App {
     }
 
     fn draw_help(&self, f: &mut ratatui::Frame) {
-        let height = (HELP.len() + LEGEND.len()) as u16 + 5;
-        let area = centered(f.area(), 60, height);
+        // Key column (9) and gap (2), the longest text, and the border (2).
+        let longest = HELP
+            .iter()
+            .chain(LEGEND)
+            .map(|(_, v)| v.chars().count())
+            .max()
+            .unwrap_or(0);
+        let width = (9 + 2 + longest + 2) as u16;
+        // Every line, a blank line between keys and legend, and the border.
+        let height = (HELP.len() + LEGEND.len() + 3) as u16;
+        let area = centered(f.area(), width, height);
         let lines: Vec<Line> = HELP
             .iter()
             .chain([("", "")].iter())
@@ -1569,7 +1612,9 @@ impl App {
             .collect();
         f.render_widget(Clear, area);
         f.render_widget(
-            Paragraph::new(lines).block(Block::bordered().title(" Keys · any key to close ")),
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(Block::bordered().title(" Keys · any key to close ")),
             area,
         );
     }

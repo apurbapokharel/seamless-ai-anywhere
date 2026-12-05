@@ -100,6 +100,32 @@ impl RemoteMachine {
         Ok(self.ssh().arg(&self.alias).status()?.code())
     }
 
+    /// Run `claude --resume <id>` in `project` on the machine, with a
+    /// terminal (`ssh -t`). It runs in the user's login shell, so a `claude`
+    /// installed in their profile's `PATH` is found. Returns the exit code:
+    /// 127 means `claude` was not found, 255 that ssh itself failed.
+    /// The caller must hand the terminal over first.
+    pub fn resume(&self, project: &str, id: &str) -> io::Result<Option<i32>> {
+        let inner = format!(
+            "cd {} && exec claude --resume {}",
+            quote(project),
+            quote(id)
+        );
+        // `sh -c` first, because the login shell may not be POSIX (fish).
+        let remote = format!(
+            "sh -c {} sh {}",
+            quote(r#"exec "${SHELL:-sh}" -l -c "$1""#),
+            quote(&inner)
+        );
+        Ok(self
+            .ssh()
+            .arg("-t")
+            .arg(&self.alias)
+            .arg(remote)
+            .status()?
+            .code())
+    }
+
     /// Install this computer's public key on the machine with `ssh-copy-id`,
     /// through the shared connection, so no password is asked again.
     /// The caller must hand the terminal over first.
