@@ -11,6 +11,11 @@ use std::time::SystemTime;
 /// Where Claude Code keeps conversations, relative to the home folder.
 pub const PROJECTS_DIR: &str = ".claude/projects";
 
+/// Where `sai` keeps archived conversations, relative to the home folder.
+/// Same layout as `PROJECTS_DIR`. Claude does not look here, so archived
+/// conversations do not appear in `claude --resume`.
+pub const ARCHIVE_DIR: &str = ".local/share/sai/archive";
+
 /// Where Claude Code records running sessions, one `<pid>.json` each.
 pub const SESSIONS_DIR: &str = ".claude/sessions";
 
@@ -19,9 +24,6 @@ const PROMPT_LEN: usize = 200;
 
 /// How many characters of the first prompt to use as a fallback title.
 const PROMPT_TITLE_LEN: usize = 60;
-
-/// How many prompts to keep for the preview.
-const PREVIEW_PROMPTS: usize = 5;
 
 /// One conversation.
 #[derive(Debug, Clone)]
@@ -36,14 +38,26 @@ pub struct Session {
     pub size: u64,
     /// Path of the `.jsonl` file, relative to the home folder.
     pub file: PathBuf,
-    /// The first prompts the user typed, for the preview.
-    pub prompts: Vec<String>,
+    /// The first prompt the user typed.
+    pub first_prompt: Option<String>,
+    /// The last prompt the user typed: where the conversation left off.
+    pub last_prompt: Option<String>,
     /// Number of prompts the user typed.
     pub prompt_count: usize,
     /// Number of assistant replies that contain text.
     pub reply_count: usize,
     /// Open in a running Claude right now.
     pub open: bool,
+    /// Archived by `sai`: the files are under `ARCHIVE_DIR`.
+    pub archived: bool,
+}
+
+impl Session {
+    /// The sidecar folder (subagent transcripts, tool results), next to the
+    /// `.jsonl` file. It may not exist.
+    pub fn sidecar(&self) -> PathBuf {
+        self.file.with_extension("")
+    }
 }
 
 /// Claude's folder name for a project path: every character that is not
@@ -54,11 +68,29 @@ pub fn encode_project_path(path: &str) -> String {
         .collect()
 }
 
-/// List every conversation on the machine, newest first.
+/// List every conversation on the machine, archived ones included, newest first.
 pub fn list_sessions(machine: &dyn Machine) -> io::Result<Vec<Session>> {
-    let root = Path::new(PROJECTS_DIR);
     let open = open_sessions(machine)?;
     let mut sessions = Vec::new();
+    list_in(
+        machine,
+        Path::new(PROJECTS_DIR),
+        false,
+        &open,
+        &mut sessions,
+    )?;
+    list_in(machine, Path::new(ARCHIVE_DIR), true, &open, &mut sessions)?;
+    sessions.sort_by(|a, b| b.modified.cmp(&a.modified));
+    Ok(sessions)
+}
+
+fn list_in(
+    machine: &dyn Machine,
+    root: &Path,
+    archived: bool,
+    open: &HashSet<String>,
+    sessions: &mut Vec<Session>,
+) -> io::Result<()> {
     for dir in machine.list_dir(root)?.into_iter().filter(|d| d.is_dir) {
         let dir_path = root.join(&dir.name);
         for file in machine.list_dir(&dir_path)? {
@@ -80,23 +112,24 @@ pub fn list_sessions(machine: &dyn Machine) -> io::Result<Vec<Session>> {
                     .custom_title
                     .or(info.ai_title)
                     .or_else(|| {
-                        info.prompts
-                            .first()
+                        info.first_prompt
+                            .as_ref()
                             .map(|p| p.chars().take(PROMPT_TITLE_LEN).collect())
                     })
                     .unwrap_or_else(|| "(empty conversation)".to_string()),
                 modified: file.modified,
                 size: file.size,
                 file: path,
-                prompts: info.prompts,
+                first_prompt: info.first_prompt,
+                last_prompt: info.last_prompt,
                 prompt_count: info.prompt_count,
                 reply_count: info.reply_count,
                 open: open.contains(id),
+                archived,
             });
         }
     }
-    sessions.sort_by(|a, b| b.modified.cmp(&a.modified));
-    Ok(sessions)
+    Ok(())
 }
 
 /// Ids of the sessions open in a running Claude.
@@ -152,7 +185,8 @@ struct ParsedInfo {
     cwds: Vec<String>,
     custom_title: Option<String>,
     ai_title: Option<String>,
-    prompts: Vec<String>,
+    first_prompt: Option<String>,
+    last_prompt: Option<String>,
     prompt_count: usize,
     reply_count: usize,
 }
@@ -183,9 +217,10 @@ fn parse(text: &str) -> ParsedInfo {
             Some("user") => {
                 if let Some(p) = user_prompt(&v) {
                     info.prompt_count += 1;
-                    if info.prompts.len() < PREVIEW_PROMPTS {
-                        info.prompts.push(p);
+                    if info.first_prompt.is_none() {
+                        info.first_prompt = Some(p.clone());
                     }
+                    info.last_prompt = Some(p);
                 }
             }
             Some("assistant") if has_text(&v) => info.reply_count += 1,

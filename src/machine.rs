@@ -30,6 +30,10 @@ pub trait Machine {
     /// a relative path is relative to the home folder.
     fn exists(&self, path: &Path) -> bool;
 
+    /// Move a file or folder. Creates the destination's parent folders.
+    /// Fails if the destination exists, so nothing is ever overwritten.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+
     /// Whether process `pid` is running. When `start` is given, the process
     /// must also have that start time, so a reused pid does not count.
     fn process_alive(&self, pid: u32, start: Option<&str>) -> bool;
@@ -86,6 +90,20 @@ impl Machine for LocalMachine {
 
     fn exists(&self, path: &Path) -> bool {
         self.abs(path).exists()
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let (from, to) = (self.abs(from), self.abs(to));
+        if to.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} already exists", to.display()),
+            ));
+        }
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(from, to)
     }
 
     fn process_alive(&self, pid: u32, start: Option<&str>) -> bool {

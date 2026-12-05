@@ -16,7 +16,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let app = App::new(&machine, sessions);
+    let app = App::new(Box::new(machine), sessions);
     let result = ratatui::run(|terminal| app.run(terminal));
     if let Err(e) = result {
         eprintln!("sai: {e}");

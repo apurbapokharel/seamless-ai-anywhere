@@ -1,7 +1,8 @@
 //! The terminal UI: machines, project tree, preview.
 
-use crate::claude_store::Session;
+use crate::claude_store::{self, Session};
 use crate::machine::Machine;
+use crate::ops;
 use crate::tree::{self, Node, Row, View};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -21,6 +22,9 @@ const HELP: &[(&str, &str)] = &[
     ("h / ←", "collapse folder, or go to parent"),
     ("g / G", "go to top / bottom"),
     ("m", "show only projects whose folder is missing"),
+    ("a", "archive: hide from claude --resume, can be restored"),
+    ("u", "restore an archived conversation"),
+    ("A", "show or hide archived conversations"),
     ("?", "show or hide this help"),
     ("q / Esc", "quit"),
 ];
@@ -28,11 +32,15 @@ const HELP: &[(&str, &str)] = &[
 const LEGEND: &[(&str, &str)] = &[
     ("✗", "project folder no longer exists"),
     ("●", "open in a running Claude"),
+    ("grey", "archived"),
 ];
 
 pub struct App {
-    machine: String,
+    machine: Box<dyn Machine>,
     sessions: Vec<Session>,
+    show_archived: bool,
+    /// Result of the last action, shown under the tree.
+    status: Option<(String, bool)>,
     root: Node,
     collapsed: HashSet<String>,
     missing: HashSet<String>,
@@ -43,16 +51,15 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(machine: &dyn Machine, sessions: Vec<Session>) -> Self {
-        let root = tree::build(&sessions);
+    pub fn new(machine: Box<dyn Machine>, sessions: Vec<Session>) -> Self {
+        let root = tree::build(&sessions, false);
         let collapsed = tree::initially_collapsed(&root);
-        let missing = tree::projects(&root)
-            .into_iter()
-            .filter(|p| !machine.exists(Path::new(p)))
-            .collect();
+        let missing = missing_projects(machine.as_ref(), &sessions);
         let mut app = Self {
-            machine: machine.name().to_string(),
+            machine,
             sessions,
+            show_archived: false,
+            status: None,
             root,
             collapsed,
             missing,
@@ -78,6 +85,7 @@ impl App {
                 self.help = false;
                 continue;
             }
+            self.status = None;
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                 KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
@@ -90,11 +98,65 @@ impl App {
                 KeyCode::Char('h') | KeyCode::Left => self.collapse(),
                 KeyCode::Char('m') => {
                     self.only_missing = !self.only_missing;
-                    self.refresh_rows(None);
+                    self.refresh_rows(self.current_folder());
+                }
+                KeyCode::Char('a') => self.archive_or_restore(true),
+                KeyCode::Char('u') => self.archive_or_restore(false),
+                KeyCode::Char('A') => {
+                    self.show_archived = !self.show_archived;
+                    self.root = tree::build(&self.sessions, self.show_archived);
+                    self.refresh_rows(self.current_folder());
                 }
                 KeyCode::Char('?') => self.help = true,
                 _ => {}
             }
+        }
+    }
+
+    fn archive_or_restore(&mut self, archive: bool) {
+        let Some(Row::Session { index, .. }) = self.rows.get(self.selected()) else {
+            self.set_status("Select a conversation first.", true);
+            return;
+        };
+        let s = self.sessions[*index].clone();
+        let result = if archive {
+            ops::archive(self.machine.as_ref(), &s)
+        } else {
+            ops::restore(self.machine.as_ref(), &s)
+        };
+        let verb = if archive { "archive" } else { "restore" };
+        match result {
+            Ok(()) => {
+                let done = if archive { "Archived" } else { "Restored" };
+                self.reload(&s.project_path);
+                self.set_status(&format!("{done}: {}", s.title), false);
+            }
+            Err(e) => self.set_status(&format!("Cannot {verb} \"{}\": {e}", s.title), true),
+        }
+    }
+
+    /// The folder under the cursor, or the project of the conversation under it.
+    fn current_folder(&self) -> Option<String> {
+        match self.rows.get(self.selected())? {
+            Row::Folder { path, .. } => Some(path.clone()),
+            Row::Session { index, .. } => Some(self.sessions[*index].project_path.clone()),
+        }
+    }
+
+    fn set_status(&mut self, text: &str, error: bool) {
+        self.status = Some((text.to_string(), error));
+    }
+
+    /// Read the sessions again after a change, keeping the cursor near `near`.
+    fn reload(&mut self, near: &str) {
+        match claude_store::list_sessions(self.machine.as_ref()) {
+            Ok(sessions) => {
+                self.missing = missing_projects(self.machine.as_ref(), &sessions);
+                self.sessions = sessions;
+                self.root = tree::build(&self.sessions, self.show_archived);
+                self.refresh_rows(Some(near.to_string()));
+            }
+            Err(e) => self.set_status(&format!("Cannot read conversations: {e}"), true),
         }
     }
 
@@ -168,23 +230,30 @@ impl App {
         ])
         .areas(f.area());
 
-        let machine_list = List::new([ListItem::new(format!("● {}", self.machine))])
+        let machine_list = List::new([ListItem::new(format!("● {}", self.machine.name()))])
             .block(Block::bordered().title(" Machines "));
         f.render_widget(machine_list, machines);
 
         let items: Vec<ListItem> = self.rows.iter().map(|r| self.row_item(r)).collect();
-        let filter = if self.only_missing {
-            " · missing only"
-        } else {
-            ""
-        };
+        let mut filters = String::new();
+        if self.only_missing {
+            filters.push_str(" · missing only");
+        }
+        if self.show_archived {
+            filters.push_str(" · with archived");
+        }
+        let active = self.sessions.iter().filter(|s| !s.archived).count();
         let title = format!(
-            " {}: {} conversations{filter} · ? help ",
-            self.machine,
-            self.sessions.len()
+            " {}: {active} conversations{filters} · ? help ",
+            self.machine.name()
         );
+        let mut block = Block::bordered().title(title);
+        if let Some((text, error)) = &self.status {
+            let color = if *error { Color::Red } else { Color::Green };
+            block = block.title_bottom(Line::from(format!(" {text} ")).fg(color));
+        }
         let tree_list = List::new(items)
-            .block(Block::bordered().title(title))
+            .block(block)
             .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         f.render_stateful_widget(tree_list, tree_area, &mut self.list);
 
@@ -224,7 +293,11 @@ impl App {
                 if s.open {
                     spans.push(Span::raw("● ").fg(Color::Green));
                 }
-                spans.push(Span::raw(s.title.clone()));
+                if s.archived {
+                    spans.push(Span::raw(format!("{} (archived)", s.title)).dark_gray());
+                } else {
+                    spans.push(Span::raw(s.title.clone()));
+                }
                 ListItem::new(Line::from(spans))
             }
         }
@@ -270,6 +343,11 @@ impl App {
         if s.open {
             lines.push(Line::from("● Open in a running Claude").fg(Color::Green));
         }
+        if s.archived {
+            lines.push(
+                Line::from("Archived: not in claude --resume. Press u to restore.").dark_gray(),
+            );
+        }
         let missing = self.missing.contains(&s.project_path);
         let mut project = vec![Span::raw(format!("{:<10}", "project")).dim()];
         if missing {
@@ -290,12 +368,17 @@ impl App {
         ));
         lines.push(field("size", size(s.size)));
         lines.push(field("session", s.id.clone()));
-        if !s.prompts.is_empty() {
+        if let Some(first) = &s.first_prompt {
             lines.push(Line::default());
-            lines.push(Line::from("First prompts").dim());
-            for p in &s.prompts {
-                lines.push(Line::from(format!("› {p}")));
-            }
+            lines.push(Line::from("First prompt").dim());
+            lines.push(Line::from(format!("› {first}")));
+        }
+        if let Some(last) = &s.last_prompt
+            && s.prompt_count > 1
+        {
+            lines.push(Line::default());
+            lines.push(Line::from("Last prompt").dim());
+            lines.push(Line::from(format!("› {last}")));
         }
         lines
     }
@@ -315,6 +398,16 @@ impl App {
             area,
         );
     }
+}
+
+/// Projects whose folder no longer exists on the machine.
+fn missing_projects(machine: &dyn Machine, sessions: &[Session]) -> HashSet<String> {
+    let paths: HashSet<&str> = sessions.iter().map(|s| s.project_path.as_str()).collect();
+    paths
+        .into_iter()
+        .filter(|p| !machine.exists(Path::new(p)))
+        .map(str::to_string)
+        .collect()
 }
 
 fn plural(n: usize) -> &'static str {

@@ -16,8 +16,9 @@ pub struct Node {
     pub sessions: Vec<usize>,
 }
 
-/// Build the tree from sessions sorted newest first.
-pub fn build(sessions: &[Session]) -> Node {
+/// Build the tree from sessions sorted newest first. Archived sessions are
+/// left out unless `show_archived`.
+pub fn build(sessions: &[Session], show_archived: bool) -> Node {
     #[derive(Default)]
     struct Raw {
         children: BTreeMap<String, Raw>,
@@ -25,6 +26,9 @@ pub fn build(sessions: &[Session]) -> Node {
     }
     let mut root = Raw::default();
     for (i, s) in sessions.iter().enumerate() {
+        if s.archived && !show_archived {
+            continue;
+        }
         let mut node = &mut root;
         for part in s.project_path.split('/').filter(|p| !p.is_empty()) {
             node = node.children.entry(part.to_string()).or_default();

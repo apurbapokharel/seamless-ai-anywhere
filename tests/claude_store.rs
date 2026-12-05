@@ -1,42 +1,10 @@
 //! Tests through the `Machine` interface, on a fake home folder.
 
-use sai::claude_store::{PROJECTS_DIR, encode_project_path, list_sessions};
+mod common;
+
+use common::TempHome;
+use sai::claude_store::{encode_project_path, list_sessions};
 use sai::machine::LocalMachine;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-/// A temporary home folder, deleted when the test ends.
-struct TempHome(PathBuf);
-
-impl TempHome {
-    fn new() -> Self {
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "sai-test-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-
-    /// Write a conversation into a project folder named `dir`.
-    fn write_raw(&self, dir: &str, id: &str, lines: &[&str]) {
-        let folder = self.0.join(PROJECTS_DIR).join(dir);
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join(format!("{id}.jsonl")), lines.join("\n")).unwrap();
-    }
-}
-
-impl Drop for TempHome {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 #[test]
 fn conversation_is_found_in_its_encoded_project_folder() {
