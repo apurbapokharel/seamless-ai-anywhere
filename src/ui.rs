@@ -6,6 +6,8 @@ use crate::ops;
 use crate::tree::{self, Node, Row, View};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -27,6 +29,7 @@ const HELP: &[(&str, &str)] = &[
         "M",
         "select every conversation in projects with a missing folder",
     ),
+    ("Enter", "resume the conversation in claude"),
     ("a", "archive: hide from claude --resume, can be restored"),
     ("u", "restore an archived conversation"),
     ("d", "delete for good, after a confirmation"),
@@ -150,6 +153,7 @@ impl App {
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Esc if !self.marked.is_empty() => self.marked.clear(),
                 KeyCode::Esc => return Ok(()),
+                KeyCode::Enter => self.resume(terminal)?,
                 KeyCode::Char(' ') => self.toggle_mark(),
                 KeyCode::Char('M') => self.mark_missing(),
                 KeyCode::Char('d') => self.request(Action::Delete),
@@ -248,6 +252,51 @@ impl App {
             ),
         };
         self.set_status(&message, !failed.is_empty());
+    }
+
+    /// Run `claude --resume <id>` in the project folder of the conversation
+    /// under the cursor. The terminal is handed to Claude until it exits.
+    fn resume(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        let s = match self.rows.get(self.selected()) {
+            Some(Row::Session { index, .. }) => self.sessions[*index].clone(),
+            _ => {
+                self.set_status("Select a conversation to resume.", true);
+                return Ok(());
+            }
+        };
+        let why_not = if s.archived {
+            Some("it is archived. Press u to restore it first.")
+        } else if s.open {
+            Some("it is already open in a running Claude.")
+        } else if self.missing.contains(&s.project_path) {
+            Some("its project folder no longer exists.")
+        } else {
+            None
+        };
+        if let Some(why) = why_not {
+            self.set_status(&format!("Cannot resume: {why}"), true);
+            return Ok(());
+        }
+
+        ratatui::try_restore()?;
+        let result = std::process::Command::new("claude")
+            .arg("--resume")
+            .arg(&s.id)
+            .current_dir(&s.project_path)
+            .status();
+        enable_raw_mode()?;
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        terminal.clear()?;
+
+        self.reload(&s.project_path);
+        match result {
+            Ok(status) if status.success() => {
+                self.set_status(&format!("Back from Claude: {}", s.title), false)
+            }
+            Ok(status) => self.set_status(&format!("Claude exited with {status}."), true),
+            Err(e) => self.set_status(&format!("Cannot start claude: {e}"), true),
+        }
+        Ok(())
     }
 
     /// Select or unselect the conversation under the cursor, or all
