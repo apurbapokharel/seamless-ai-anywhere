@@ -1,5 +1,5 @@
 use sai::claude_store;
-use sai::machine::{LocalMachine, Machine};
+use sai::machine::LocalMachine;
 use sai::ui::App;
 use std::process::ExitCode;
 
@@ -16,7 +16,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let app = App::new(machine.name().to_string(), sessions);
+    let app = App::new(&machine, sessions);
     let result = ratatui::run(|terminal| app.run(terminal));
     if let Err(e) = result {
         eprintln!("sai: {e}");

@@ -69,6 +69,8 @@ pub enum Row {
         label: String,
         count: usize,
         expanded: bool,
+        /// A project whose folder no longer exists on the machine.
+        missing: bool,
     },
     Session {
         depth: usize,
@@ -84,34 +86,68 @@ impl Row {
     }
 }
 
-/// The visible rows, given which folders are collapsed.
-pub fn rows(root: &Node, collapsed: &HashSet<String>) -> Vec<Row> {
-    fn walk(node: &Node, depth: usize, collapsed: &HashSet<String>, out: &mut Vec<Row>) {
-        let expanded = !collapsed.contains(&node.path);
+/// Which folders to show.
+pub struct View<'a> {
+    pub collapsed: &'a HashSet<String>,
+    /// Projects whose folder no longer exists.
+    pub missing: &'a HashSet<String>,
+    /// Show only projects whose folder is missing, and the folders above them.
+    pub only_missing: bool,
+}
+
+/// The visible rows.
+pub fn rows(root: &Node, view: &View) -> Vec<Row> {
+    fn has_missing(node: &Node, missing: &HashSet<String>) -> bool {
+        missing.contains(&node.path) || node.children.iter().any(|c| has_missing(c, missing))
+    }
+    fn walk(node: &Node, depth: usize, view: &View, out: &mut Vec<Row>) {
+        if view.only_missing && !has_missing(node, view.missing) {
+            return;
+        }
+        let missing = view.missing.contains(&node.path);
+        let expanded = !view.collapsed.contains(&node.path);
         out.push(Row::Folder {
             depth,
             path: node.path.clone(),
             label: node.label.clone(),
             count: node.sessions.len(),
             expanded,
+            missing,
         });
         if !expanded {
             return;
         }
         // A folder's own conversations come before its subfolders, so they
         // are not mistaken for the last subfolder's.
-        for &index in &node.sessions {
-            out.push(Row::Session {
-                depth: depth + 1,
-                index,
-            });
+        if missing || !view.only_missing {
+            for &index in &node.sessions {
+                out.push(Row::Session {
+                    depth: depth + 1,
+                    index,
+                });
+            }
         }
         for child in &node.children {
-            walk(child, depth + 1, collapsed, out);
+            walk(child, depth + 1, view, out);
         }
     }
     let mut out = Vec::new();
-    walk(root, 0, collapsed, &mut out);
+    walk(root, 0, view, &mut out);
+    out
+}
+
+/// Paths of all projects (folders with conversations).
+pub fn projects(root: &Node) -> Vec<String> {
+    fn walk(node: &Node, out: &mut Vec<String>) {
+        if !node.sessions.is_empty() {
+            out.push(node.path.clone());
+        }
+        for child in &node.children {
+            walk(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
     out
 }
 

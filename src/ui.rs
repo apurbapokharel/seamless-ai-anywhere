@@ -1,15 +1,18 @@
 //! The terminal UI: machines, project tree, preview.
 
 use crate::claude_store::Session;
-use crate::tree::{self, Node, Row};
+use crate::machine::Machine;
+use crate::tree::{self, Node, Row, View};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use std::collections::HashSet;
 use std::io;
+use std::path::Path;
+use std::time::SystemTime;
 
 const HELP: &[(&str, &str)] = &[
     ("j / ↓", "move down"),
@@ -17,8 +20,14 @@ const HELP: &[(&str, &str)] = &[
     ("l / →", "expand folder"),
     ("h / ←", "collapse folder, or go to parent"),
     ("g / G", "go to top / bottom"),
+    ("m", "show only projects whose folder is missing"),
     ("?", "show or hide this help"),
     ("q / Esc", "quit"),
+];
+
+const LEGEND: &[(&str, &str)] = &[
+    ("✗", "project folder no longer exists"),
+    ("●", "open in a running Claude"),
 ];
 
 pub struct App {
@@ -26,27 +35,34 @@ pub struct App {
     sessions: Vec<Session>,
     root: Node,
     collapsed: HashSet<String>,
+    missing: HashSet<String>,
+    only_missing: bool,
     rows: Vec<Row>,
     list: ListState,
     help: bool,
 }
 
 impl App {
-    pub fn new(machine: String, sessions: Vec<Session>) -> Self {
+    pub fn new(machine: &dyn Machine, sessions: Vec<Session>) -> Self {
         let root = tree::build(&sessions);
         let collapsed = tree::initially_collapsed(&root);
-        let rows = tree::rows(&root, &collapsed);
-        let mut list = ListState::default();
-        list.select(Some(0));
-        Self {
-            machine,
+        let missing = tree::projects(&root)
+            .into_iter()
+            .filter(|p| !machine.exists(Path::new(p)))
+            .collect();
+        let mut app = Self {
+            machine: machine.name().to_string(),
             sessions,
             root,
             collapsed,
-            rows,
-            list,
+            missing,
+            only_missing: false,
+            rows: Vec::new(),
+            list: ListState::default(),
             help: false,
-        }
+        };
+        app.refresh_rows(None);
+        app
     }
 
     pub fn run(mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
@@ -72,6 +88,10 @@ impl App {
                 }
                 KeyCode::Char('l') | KeyCode::Right => self.expand(),
                 KeyCode::Char('h') | KeyCode::Left => self.collapse(),
+                KeyCode::Char('m') => {
+                    self.only_missing = !self.only_missing;
+                    self.refresh_rows(None);
+                }
                 KeyCode::Char('?') => self.help = true,
                 _ => {}
             }
@@ -88,20 +108,30 @@ impl App {
         self.list.select(Some(next as usize));
     }
 
+    /// Rebuild the visible rows. Keep the cursor on folder `keep`, or go to the top.
     fn refresh_rows(&mut self, keep: Option<String>) {
-        self.rows = tree::rows(&self.root, &self.collapsed);
-        if let Some(path) = keep {
-            let at = self
-                .rows
+        self.rows = tree::rows(
+            &self.root,
+            &View {
+                collapsed: &self.collapsed,
+                missing: &self.missing,
+                only_missing: self.only_missing,
+            },
+        );
+        let at = keep.and_then(|path| {
+            self.rows
                 .iter()
-                .position(|r| matches!(r, Row::Folder { path: p, .. } if *p == path));
-            self.list.select(at.or(Some(0)));
-        }
+                .position(|r| matches!(r, Row::Folder { path: p, .. } if *p == path))
+        });
+        self.list.select(Some(at.unwrap_or(0)));
     }
 
     fn expand(&mut self) {
-        if let Some(Row::Folder { path, expanded, .. }) = self.rows.get(self.selected()).cloned()
-            && !expanded
+        if let Some(Row::Folder {
+            path,
+            expanded: false,
+            ..
+        }) = self.rows.get(self.selected()).cloned()
         {
             self.collapsed.remove(&path);
             self.refresh_rows(Some(path));
@@ -143,8 +173,13 @@ impl App {
         f.render_widget(machine_list, machines);
 
         let items: Vec<ListItem> = self.rows.iter().map(|r| self.row_item(r)).collect();
+        let filter = if self.only_missing {
+            " · missing only"
+        } else {
+            ""
+        };
         let title = format!(
-            " {}: {} conversations · ? help ",
+            " {}: {} conversations{filter} · ? help ",
             self.machine,
             self.sessions.len()
         );
@@ -167,10 +202,17 @@ impl App {
                 label,
                 count,
                 expanded,
+                missing,
                 ..
             } => {
                 let arrow = if *expanded { "▾" } else { "▸" };
-                let mut spans = vec![Span::raw(format!("{indent}{arrow} {label}")).bold()];
+                let mut spans = vec![Span::raw(format!("{indent}{arrow} "))];
+                if *missing {
+                    spans.push(Span::raw("✗ ").fg(Color::Red).bold());
+                    spans.push(Span::raw(label.clone()).fg(Color::Red).bold());
+                } else {
+                    spans.push(Span::raw(label.clone()).bold());
+                }
                 if *count > 0 {
                     spans.push(Span::raw(format!("  {count}")).dim());
                 }
@@ -178,27 +220,38 @@ impl App {
             }
             Row::Session { index, .. } => {
                 let s = &self.sessions[*index];
-                ListItem::new(format!("{indent}  {}", s.title))
+                let mut spans = vec![Span::raw(format!("{indent}  "))];
+                if s.open {
+                    spans.push(Span::raw("● ").fg(Color::Green));
+                }
+                spans.push(Span::raw(s.title.clone()));
+                ListItem::new(Line::from(spans))
             }
         }
     }
 
     fn preview(&self) -> Paragraph<'static> {
         let lines = match self.rows.get(self.selected()) {
-            Some(Row::Session { index, .. }) => {
-                let s = &self.sessions[*index];
-                vec![
-                    Line::from(s.title.clone()).bold(),
-                    Line::default(),
-                    Line::from(format!("project: {}", s.project_path)),
-                    Line::from(format!("session: {}", s.id)),
-                ]
+            Some(Row::Session { index, .. }) => self.session_preview(&self.sessions[*index]),
+            Some(Row::Folder {
+                path,
+                count,
+                missing,
+                ..
+            }) => {
+                let mut lines = vec![Line::from(path.clone()).bold(), Line::default()];
+                if *missing {
+                    lines.push(Line::from("✗ This folder no longer exists.").fg(Color::Red));
+                }
+                lines.push(Line::from(format!(
+                    "{count} conversation{} in this folder",
+                    plural(*count)
+                )));
+                lines
             }
-            Some(Row::Folder { path, count, .. }) => vec![
-                Line::from(path.clone()).bold(),
-                Line::default(),
-                Line::from(format!("{count} conversations in this folder")),
-            ],
+            None if self.only_missing => {
+                vec![Line::from("No project has a missing folder.")]
+            }
             None => vec![Line::from("No conversations found.")],
         };
         Paragraph::new(lines)
@@ -206,10 +259,54 @@ impl App {
             .block(Block::bordered().title(" Preview "))
     }
 
+    fn session_preview(&self, s: &Session) -> Vec<Line<'static>> {
+        let field = |name: &str, value: String| {
+            Line::from(vec![
+                Span::raw(format!("{name:<10}")).dim(),
+                Span::raw(value),
+            ])
+        };
+        let mut lines = vec![Line::from(s.title.clone()).bold(), Line::default()];
+        if s.open {
+            lines.push(Line::from("● Open in a running Claude").fg(Color::Green));
+        }
+        let missing = self.missing.contains(&s.project_path);
+        let mut project = vec![Span::raw(format!("{:<10}", "project")).dim()];
+        if missing {
+            project.push(Span::raw("✗ ").fg(Color::Red));
+        }
+        project.push(Span::raw(s.project_path.clone()));
+        lines.push(Line::from(project));
+        lines.push(field("last used", ago(s.modified)));
+        lines.push(field(
+            "messages",
+            format!(
+                "{} prompt{}, {} repl{}",
+                s.prompt_count,
+                plural(s.prompt_count),
+                s.reply_count,
+                if s.reply_count == 1 { "y" } else { "ies" }
+            ),
+        ));
+        lines.push(field("size", size(s.size)));
+        lines.push(field("session", s.id.clone()));
+        if !s.prompts.is_empty() {
+            lines.push(Line::default());
+            lines.push(Line::from("First prompts").dim());
+            for p in &s.prompts {
+                lines.push(Line::from(format!("› {p}")));
+            }
+        }
+        lines
+    }
+
     fn draw_help(&self, f: &mut ratatui::Frame) {
-        let area = centered(f.area(), 50, HELP.len() as u16 + 4);
+        let height = (HELP.len() + LEGEND.len()) as u16 + 5;
+        let area = centered(f.area(), 60, height);
         let lines: Vec<Line> = HELP
             .iter()
+            .chain([("", "")].iter())
+            .chain(LEGEND)
             .map(|(k, v)| Line::from(vec![Span::raw(format!("{k:>9}  ")).bold(), Span::raw(*v)]))
             .collect();
         f.render_widget(Clear, area);
@@ -217,6 +314,40 @@ impl App {
             Paragraph::new(lines).block(Block::bordered().title(" Keys · any key to close ")),
             area,
         );
+    }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+/// "5m ago", "3h ago", "2d ago".
+fn ago(t: SystemTime) -> String {
+    let secs = SystemTime::now()
+        .duration_since(t)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match secs {
+        0..60 => "just now".to_string(),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86400),
+    }
+}
+
+/// "812 B", "4.2 KB", "11.3 MB".
+fn size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 

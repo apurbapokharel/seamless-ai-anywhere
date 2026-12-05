@@ -1,6 +1,7 @@
 //! The `Machine` interface: everything `sai` does to one machine's files.
 //!
-//! Paths given to a machine are relative to that machine's home folder.
+//! Relative paths given to a machine are relative to its home folder.
+//! Absolute paths are paths on the machine itself.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,14 @@ pub trait Machine {
 
     /// Read a whole file as text.
     fn read_to_string(&self, path: &Path) -> io::Result<String>;
+
+    /// Whether a path exists. An absolute path is a path on the machine;
+    /// a relative path is relative to the home folder.
+    fn exists(&self, path: &Path) -> bool;
+
+    /// Whether process `pid` is running. When `start` is given, the process
+    /// must also have that start time, so a reused pid does not count.
+    fn process_alive(&self, pid: u32, start: Option<&str>) -> bool;
 }
 
 /// A machine whose files are on this computer, rooted at a home folder.
@@ -74,4 +83,36 @@ impl Machine for LocalMachine {
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
         std::fs::read_to_string(self.abs(path))
     }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.abs(path).exists()
+    }
+
+    fn process_alive(&self, pid: u32, start: Option<&str>) -> bool {
+        // Linux: /proc/<pid>/stat holds the start time as field 22.
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            return match start {
+                Some(start) => proc_start_time(&stat) == Some(start),
+                None => true,
+            };
+        }
+        if Path::new("/proc/self").exists() {
+            // /proc works here, so the process is gone.
+            return false;
+        }
+        // macOS and others: `kill -0` checks the pid only.
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+/// Field 22 (start time) of a `/proc/<pid>/stat` line. Field 2 is the
+/// command name in parentheses and can contain spaces, so count from the
+/// last `)`.
+fn proc_start_time(stat: &str) -> Option<&str> {
+    let after_name = &stat[stat.rfind(')')? + 1..];
+    after_name.split_whitespace().nth(22 - 3)
 }

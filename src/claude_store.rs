@@ -3,6 +3,7 @@
 
 use crate::machine::Machine;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -10,8 +11,17 @@ use std::time::SystemTime;
 /// Where Claude Code keeps conversations, relative to the home folder.
 pub const PROJECTS_DIR: &str = ".claude/projects";
 
+/// Where Claude Code records running sessions, one `<pid>.json` each.
+pub const SESSIONS_DIR: &str = ".claude/sessions";
+
+/// How many characters of a prompt to keep.
+const PROMPT_LEN: usize = 200;
+
 /// How many characters of the first prompt to use as a fallback title.
 const PROMPT_TITLE_LEN: usize = 60;
+
+/// How many prompts to keep for the preview.
+const PREVIEW_PROMPTS: usize = 5;
 
 /// One conversation.
 #[derive(Debug, Clone)]
@@ -26,6 +36,14 @@ pub struct Session {
     pub size: u64,
     /// Path of the `.jsonl` file, relative to the home folder.
     pub file: PathBuf,
+    /// The first prompts the user typed, for the preview.
+    pub prompts: Vec<String>,
+    /// Number of prompts the user typed.
+    pub prompt_count: usize,
+    /// Number of assistant replies that contain text.
+    pub reply_count: usize,
+    /// Open in a running Claude right now.
+    pub open: bool,
 }
 
 /// Claude's folder name for a project path: every character that is not
@@ -39,6 +57,7 @@ pub fn encode_project_path(path: &str) -> String {
 /// List every conversation on the machine, newest first.
 pub fn list_sessions(machine: &dyn Machine) -> io::Result<Vec<Session>> {
     let root = Path::new(PROJECTS_DIR);
+    let open = open_sessions(machine)?;
     let mut sessions = Vec::new();
     for dir in machine.list_dir(root)?.into_iter().filter(|d| d.is_dir) {
         let dir_path = root.join(&dir.name);
@@ -60,16 +79,57 @@ pub fn list_sessions(machine: &dyn Machine) -> io::Result<Vec<Session>> {
                 title: info
                     .custom_title
                     .or(info.ai_title)
-                    .or(info.first_prompt)
+                    .or_else(|| {
+                        info.prompts
+                            .first()
+                            .map(|p| p.chars().take(PROMPT_TITLE_LEN).collect())
+                    })
                     .unwrap_or_else(|| "(empty conversation)".to_string()),
                 modified: file.modified,
                 size: file.size,
                 file: path,
+                prompts: info.prompts,
+                prompt_count: info.prompt_count,
+                reply_count: info.reply_count,
+                open: open.contains(id),
             });
         }
     }
     sessions.sort_by(|a, b| b.modified.cmp(&a.modified));
     Ok(sessions)
+}
+
+/// Ids of the sessions open in a running Claude.
+///
+/// Claude writes `<pid>.json` for each running session. A file counts only if
+/// its process is alive and started at the recorded time, so a reused pid
+/// does not count.
+pub fn open_sessions(machine: &dyn Machine) -> io::Result<HashSet<String>> {
+    let dir = Path::new(SESSIONS_DIR);
+    let mut open = HashSet::new();
+    for entry in machine.list_dir(dir)? {
+        let Some(pid) = entry
+            .name
+            .strip_suffix(".json")
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(text) = machine.read_to_string(&dir.join(&entry.name)) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(id) = v.get("sessionId").and_then(Value::as_str) else {
+            continue;
+        };
+        let start = v.get("procStart").and_then(Value::as_str);
+        if machine.process_alive(pid, start) {
+            open.insert(id.to_string());
+        }
+    }
+    Ok(open)
 }
 
 /// The real project path of a conversation filed under `dir_name`.
@@ -92,7 +152,9 @@ struct ParsedInfo {
     cwds: Vec<String>,
     custom_title: Option<String>,
     ai_title: Option<String>,
-    first_prompt: Option<String>,
+    prompts: Vec<String>,
+    prompt_count: usize,
+    reply_count: usize,
 }
 
 fn parse(text: &str) -> ParsedInfo {
@@ -118,9 +180,15 @@ fn parse(text: &str) -> ParsedInfo {
                     info.ai_title = Some(t.to_string());
                 }
             }
-            Some("user") if info.first_prompt.is_none() => {
-                info.first_prompt = user_prompt(&v);
+            Some("user") => {
+                if let Some(p) = user_prompt(&v) {
+                    info.prompt_count += 1;
+                    if info.prompts.len() < PREVIEW_PROMPTS {
+                        info.prompts.push(p);
+                    }
+                }
             }
+            Some("assistant") if has_text(&v) => info.reply_count += 1,
             _ => {}
         }
     }
@@ -148,5 +216,17 @@ fn user_prompt(v: &Value) -> Option<String> {
         return None;
     }
     let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    Some(one_line.chars().take(PROMPT_TITLE_LEN).collect())
+    Some(one_line.chars().take(PROMPT_LEN).collect())
+}
+
+/// Whether an assistant line contains text, not only tool calls or thinking.
+fn has_text(v: &Value) -> bool {
+    v.get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|i| i.get("type").and_then(Value::as_str) == Some("text"))
+        })
 }
