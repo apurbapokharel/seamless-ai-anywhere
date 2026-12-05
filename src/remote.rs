@@ -93,6 +93,64 @@ impl RemoteMachine {
         Ok(status.success())
     }
 
+    /// Open an interactive shell on the machine, through the shared
+    /// connection. Returns ssh's exit code: 255 means ssh itself failed.
+    /// The caller must hand the terminal over first.
+    pub fn shell(&self) -> io::Result<Option<i32>> {
+        Ok(self.ssh().arg(&self.alias).status()?.code())
+    }
+
+    /// Install this computer's public key on the machine with `ssh-copy-id`,
+    /// through the shared connection, so no password is asked again.
+    /// The caller must hand the terminal over first.
+    pub fn copy_key(&self) -> io::Result<bool> {
+        println!("sai: ssh-copy-id {}", self.alias);
+        let status = Command::new("ssh-copy-id")
+            .args(["-o", "ControlMaster=auto"])
+            .arg("-o")
+            .arg(format!("ControlPath={}/%C", control_dir().display()))
+            .arg(&self.alias)
+            .status()?;
+        Ok(status.success())
+    }
+
+    /// Whether key login works on its own, without the shared connection
+    /// and without prompting.
+    pub fn key_login_works(&self) -> bool {
+        Command::new("ssh")
+            .args(["-o", "ControlPath=none", "-o", "BatchMode=yes"])
+            .arg("-o")
+            .arg(format!("ConnectTimeout={CONNECT_TIMEOUT}"))
+            .arg(&self.alias)
+            .arg("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// The login methods the server allows, for example `publickey` and
+    /// `password`, read from its refusal when keys are not offered. `None`
+    /// if the server did not say.
+    pub fn auth_methods(&self) -> Option<Vec<String>> {
+        let out = Command::new("ssh")
+            .args(["-o", "ControlPath=none", "-o", "BatchMode=yes"])
+            .args(["-o", "PubkeyAuthentication=no"])
+            .arg("-o")
+            .arg(format!("ConnectTimeout={CONNECT_TIMEOUT}"))
+            .arg(&self.alias)
+            .arg("true")
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        // "user@host: Permission denied (publickey,password)."
+        let err = String::from_utf8_lossy(&out.stderr);
+        let start = err.find("Permission denied (")? + "Permission denied (".len();
+        let end = start + err[start..].find(')')?;
+        Some(err[start..end].split(',').map(str::to_string).collect())
+    }
+
     /// Close the shared connection, if there is one. The next use logs in again.
     pub fn disconnect(&self) -> bool {
         self.ssh()

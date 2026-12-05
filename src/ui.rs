@@ -1,6 +1,7 @@
 //! The terminal UI: machines, project tree, preview.
 
 use crate::claude_store::{self, Session};
+use crate::keys::{self, PublicKey};
 use crate::machine::Machine;
 use crate::machines::{self, SshConfig};
 use crate::ops;
@@ -27,6 +28,11 @@ const HELP: &[(&str, &str)] = &[
     ("x", "remove the machine under the cursor"),
     ("r", "check a machine again, or re-read its conversations"),
     ("c / C", "connect to the machine / drop its connection"),
+    (
+        "s",
+        "open an ssh shell on the machine; exit it to come back",
+    ),
+    ("K", "remove this computer's key from the machine"),
     ("j / ↓", "move down"),
     ("k / ↑", "move up"),
     ("l / →", "expand folder"),
@@ -112,6 +118,16 @@ enum Dialog {
     AskInclude { alias: String, options: Vec<String> },
     /// Confirm removing a machine.
     Remove { alias: String, by_sai: bool },
+    /// The machine asked for a password: offer to set up key login.
+    OfferKey { alias: String },
+    /// Confirm removing this computer's key from a machine.
+    RemoveKey {
+        alias: String,
+        keys: Vec<PublicKey>,
+        lines: Vec<String>,
+        /// Set when the server's login methods could not be checked.
+        warning: Option<String>,
+    },
 }
 
 /// An action waiting for the user to confirm it, with the dry-run list.
@@ -258,6 +274,19 @@ impl App {
                 continue;
             }
             self.status = None;
+            if let Some(Dialog::OfferKey { alias }) = &self.dialog {
+                let alias = alias.clone();
+                self.dialog = None;
+                if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    self.copy_key(terminal, &alias)?;
+                } else {
+                    self.set_status(
+                        "Key login not set up. You will be offered again next time.",
+                        false,
+                    );
+                }
+                continue;
+            }
             if let Some(dialog) = self.dialog.take() {
                 self.dialog_key(dialog, key.code);
                 continue;
@@ -280,6 +309,8 @@ impl App {
                 KeyCode::Char('r') => self.refresh(),
                 KeyCode::Char('c') if self.focus == Focus::Machines => self.connect(terminal)?,
                 KeyCode::Char('C') if self.focus == Focus::Machines => self.disconnect(),
+                KeyCode::Char('s') => self.shell(terminal)?,
+                KeyCode::Char('K') if self.focus == Focus::Machines => self.start_remove_key(),
                 KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right
                     if self.focus == Focus::Machines =>
                 {
@@ -470,6 +501,147 @@ impl App {
             // The shared connection is open now, so this is quick.
             let reach = m.check();
             self.on_msg(Msg::Reach(alias.to_string(), reach));
+            // Logged in, but not with a key: offer to set one up.
+            if !m.key_login_works() {
+                self.dialog = Some(Dialog::OfferKey {
+                    alias: alias.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// `s`: an ssh shell on the selected machine. `sai` comes back when it exits.
+    fn shell(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        let Some(alias) = self.selected_machine().map(str::to_string) else {
+            self.set_status(
+                "This is the local machine. Pick another machine to open a shell.",
+                true,
+            );
+            return Ok(());
+        };
+        let m = RemoteMachine::new(&alias);
+        with_terminal(terminal, || {
+            println!("sai: ssh {alias} (exit the shell to return to sai)");
+            if m.shell()? == Some(255) {
+                println!("\nsai: ssh failed. Press Enter to go back.");
+                let _ = io::stdin().read_line(&mut String::new());
+            }
+            Ok(())
+        })?;
+        // Logging in from the shell opens the shared connection too.
+        self.check(&alias);
+        self.set_status(&format!("Back from {alias}."), false);
+        Ok(())
+    }
+
+    /// `K`: find this computer's key in the machine's `authorized_keys` and
+    /// ask before removing it. Refuses when the server allows no password,
+    /// because removing the key would lock the user out.
+    fn start_remove_key(&mut self) {
+        let Some(alias) = self.selected_machine().map(str::to_string) else {
+            self.set_status("Pick a remote machine to remove your key from.", true);
+            return;
+        };
+        if self.reach.get(&alias) != Some(&Reach::Online) {
+            self.set_status("Connect first with c.", true);
+            return;
+        }
+        let mine = keys::local_keys(self.local.as_ref());
+        if mine.is_empty() {
+            self.set_status("This computer has no public key in ~/.ssh.", true);
+            return;
+        }
+        let m = RemoteMachine::new(&alias);
+        let text = match m.read_to_string(Path::new(keys::AUTHORIZED_KEYS)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.set_status(&format!("{alias} has no ~/.ssh/authorized_keys."), false);
+                return;
+            }
+            Err(e) => {
+                self.set_status(&format!("Cannot read authorized_keys: {e}"), true);
+                return;
+            }
+        };
+        let lines = keys::matching_lines(&text, &mine);
+        if lines.is_empty() {
+            self.set_status(&format!("Your key is not on {alias}."), false);
+            return;
+        }
+        let warning = match m.auth_methods() {
+            Some(methods)
+                if !methods
+                    .iter()
+                    .any(|a| a == "password" || a == "keyboard-interactive") =>
+            {
+                self.set_status(
+                    &format!(
+                        "Not removed: {alias} allows only {}, so you would be locked out.",
+                        methods.join(", ")
+                    ),
+                    true,
+                );
+                return;
+            }
+            Some(_) => None,
+            None => Some(format!(
+                "sai could not check whether {alias} allows password login. If it does not, you will be locked out."
+            )),
+        };
+        self.dialog = Some(Dialog::RemoveKey {
+            alias,
+            keys: mine,
+            lines,
+            warning,
+        });
+    }
+
+    fn remove_key(&mut self, alias: &str, mine: &[PublicKey]) {
+        let m = RemoteMachine::new(alias);
+        match keys::remove_from(&m, mine) {
+            Err(e) => self.set_status(&format!("Not removed: {e}"), true),
+            Ok(_) if m.key_login_works() => self.set_status(
+                &format!("Removed, but {alias} still accepts a key from this computer."),
+                true,
+            ),
+            Ok(_) => self.set_status(
+                &format!("Removed. {alias} asks for a password from the next login."),
+                false,
+            ),
+        }
+    }
+
+    /// Run `ssh-copy-id`, then check that key login works without the
+    /// shared connection.
+    fn copy_key(&mut self, terminal: &mut DefaultTerminal, alias: &str) -> io::Result<()> {
+        let m = RemoteMachine::new(alias);
+        let copied = with_terminal(terminal, || {
+            let copied = m.copy_key();
+            match &copied {
+                Ok(true) => {}
+                Ok(false) => println!(
+                    "\nsai: ssh-copy-id failed. If you have no key yet, create one with ssh-keygen. Press Enter to go back."
+                ),
+                Err(e) => println!("\nsai: cannot run ssh-copy-id: {e}. Press Enter to go back."),
+            }
+            if !matches!(copied, Ok(true)) {
+                let _ = io::stdin().read_line(&mut String::new());
+            }
+            Ok(matches!(copied, Ok(true)))
+        })?;
+        if !copied {
+            self.set_status("Key login not set up.", true);
+        } else if m.key_login_works() {
+            self.set_status(
+                &format!("Key login works: {alias} will not ask for a password again."),
+                false,
+            );
+        } else {
+            self.set_status(
+                &format!("The key was copied, but {alias} still refuses key login."),
+                true,
+            );
         }
         Ok(())
     }
@@ -643,6 +815,16 @@ impl App {
                         return;
                     }
                 }
+            }
+            // Handled in `run`, which can hand the terminal over.
+            Dialog::OfferKey { .. } => return,
+            Dialog::RemoveKey { alias, keys, .. } => {
+                if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    self.remove_key(&alias, &keys);
+                } else {
+                    self.set_status("Cancelled.", false);
+                }
+                return;
             }
             Dialog::Remove { alias, by_sai } => {
                 if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
@@ -1187,6 +1369,42 @@ impl App {
                 ],
                 " y: yes · any other key: no ",
             ),
+            Dialog::OfferKey { alias } => (
+                " Set up key login? ",
+                vec![
+                    Line::from(format!("{alias} asked for a password.")).bold(),
+                    Line::default(),
+                    Line::from("sai can run ssh-copy-id to put your public key on it."),
+                    Line::from("Then ssh and sai log in without a password."),
+                    Line::default(),
+                    Line::from("Only the public key is copied. sai stores no password.").dim(),
+                ],
+                " y: yes · any other key: no ",
+            ),
+            Dialog::RemoveKey {
+                alias,
+                lines: found,
+                warning,
+                ..
+            } => {
+                let mut lines = vec![
+                    Line::from(format!("Remove this computer's key from {alias}?")).bold(),
+                    Line::default(),
+                    Line::from("These lines of ~/.ssh/authorized_keys go:"),
+                ];
+                for l in found {
+                    let short: String = l.chars().take(60).collect();
+                    lines.push(Line::from(format!("  {short}…")).dim());
+                }
+                lines.push(Line::default());
+                lines.push(Line::from("Other keys stay. A backup is made first."));
+                lines.push(Line::from("After this, ssh asks for your password again."));
+                if let Some(w) = warning {
+                    lines.push(Line::default());
+                    lines.push(Line::from(w.clone()).fg(Color::Red));
+                }
+                (" Remove key ", lines, " y: yes · any other key: cancel ")
+            }
             Dialog::Remove { alias, by_sai } => {
                 let mut lines = vec![
                     Line::from(format!("Remove {alias} from sai?")).bold(),
