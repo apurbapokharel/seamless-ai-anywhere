@@ -3,7 +3,7 @@
 
 use crate::machine::{LineFilter, Machine};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -34,6 +34,8 @@ pub struct Session {
     /// Claude's folder name for the project, for example `-home-apu-Work`.
     pub project_dir: String,
     pub title: String,
+    /// The title was set by `/rename` or by Claude, not taken from the first prompt.
+    pub titled: bool,
     pub modified: SystemTime,
     pub size: u64,
     /// Path of the `.jsonl` file, relative to the home folder.
@@ -120,11 +122,14 @@ fn list_in(
     }
     let paths: Vec<PathBuf> = found.iter().map(|(_, p, _)| p.clone()).collect();
     let summaries = machine.filter_lines(&paths, &summary_filter())?;
+    // Real folders found for Claude folder names, looked up at most once each.
+    let mut folders: HashMap<String, Option<String>> = HashMap::new();
     for ((dir_name, path, file), summary) in found.into_iter().zip(summaries) {
         let id = file.name.trim_end_matches(".jsonl");
         let mut info = parse(&summary.lines);
         info.reply_count = summary.count;
-        let project_path = project_path(&info.cwds, &dir_name);
+        let project_path = project_path(machine, &info.cwds, &dir_name, &mut folders);
+        let titled = info.custom_title.is_some() || info.ai_title.is_some();
         sessions.push(Session {
             id: id.to_string(),
             project_path,
@@ -138,6 +143,7 @@ fn list_in(
                         .map(|p| p.chars().take(PROMPT_TITLE_LEN).collect())
                 })
                 .unwrap_or_else(|| "(empty conversation)".to_string()),
+            titled,
             modified: file.modified,
             size: file.size,
             file: path,
@@ -187,16 +193,58 @@ pub fn open_sessions(machine: &dyn Machine) -> io::Result<HashSet<String>> {
 
 /// The real project path of a conversation filed under `dir_name`.
 ///
-/// A conversation can have many `cwd` values: Claude changes directory, and a
-/// conversation can be continued in another project. The project is the `cwd`
-/// whose encoding is the folder name. If none matches, use the first `cwd`.
-/// Without any `cwd`, decode the folder name, which is lossy.
-fn project_path(cwds: &[String], dir_name: &str) -> String {
-    cwds.iter()
-        .find(|c| encode_project_path(c) == dir_name)
-        .or(cwds.first())
-        .cloned()
+/// A conversation can have many `cwd` values: Claude changes directory, a
+/// conversation can be continued in another project, and a transferred one
+/// still carries the paths of where it came from. The project is the `cwd`
+/// whose encoding is the folder name. If none matches, it is the folder on
+/// the machine whose encoding is the folder name. If there is none, the first
+/// `cwd`. Without any `cwd`, the folder name decoded, which is lossy.
+fn project_path(
+    machine: &dyn Machine,
+    cwds: &[String],
+    dir_name: &str,
+    folders: &mut HashMap<String, Option<String>>,
+) -> String {
+    if let Some(cwd) = cwds.iter().find(|c| encode_project_path(c) == dir_name) {
+        return cwd.clone();
+    }
+    let found = folders
+        .entry(dir_name.to_string())
+        .or_insert_with(|| find_folder(machine, dir_name));
+    found
+        .clone()
+        .or_else(|| cwds.first().cloned())
         .unwrap_or_else(|| dir_name.replace('-', "/"))
+}
+
+/// The existing folder whose encoding is `dir_name`, found by listing one
+/// folder per level from `/`. The encoding is lossy (`my-app` and `my/app`
+/// look the same), so a name that does not fit leads back a step.
+fn find_folder(machine: &dyn Machine, dir_name: &str) -> Option<String> {
+    fn walk(machine: &dyn Machine, base: &Path, rest: &str, depth: usize) -> Option<String> {
+        if depth > 64 {
+            return None;
+        }
+        for entry in machine.list_dir(base).ok()? {
+            if !entry.is_dir {
+                continue;
+            }
+            let encoded = encode_project_path(&entry.name);
+            let path = base.join(&entry.name);
+            if rest == encoded {
+                return Some(path.to_string_lossy().into_owned());
+            }
+            if let Some(next) = rest
+                .strip_prefix(&encoded)
+                .and_then(|r| r.strip_prefix('-'))
+                && let Some(found) = walk(machine, &path, next, depth + 1)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+    walk(machine, Path::new("/"), dir_name.strip_prefix('-')?, 0)
 }
 
 #[derive(Default)]

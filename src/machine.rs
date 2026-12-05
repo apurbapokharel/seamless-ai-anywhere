@@ -52,8 +52,14 @@ pub trait Machine {
     /// List the entries of a folder. A missing folder gives an empty list.
     fn list_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>>;
 
+    /// Read a whole file, byte for byte.
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+
     /// Read a whole file as text.
-    fn read_to_string(&self, path: &Path) -> io::Result<String>;
+    fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        String::from_utf8(self.read(path)?)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
 
     /// Read many files through a line filter, in one go. The result has one
     /// entry per file, in order. A file that cannot be read gives an empty entry.
@@ -66,7 +72,12 @@ pub trait Machine {
     /// Write a whole file, replacing it if it exists. Creates parent folders.
     /// The new content is written to a temporary file first and then moved
     /// into place, so a crash never leaves a half-written file.
-    fn write(&self, path: &Path, contents: &str) -> io::Result<()>;
+    fn write_bytes(&self, path: &Path, contents: &[u8]) -> io::Result<()>;
+
+    /// Write a whole text file, as `write_bytes`.
+    fn write(&self, path: &Path, contents: &str) -> io::Result<()> {
+        self.write_bytes(path, contents.as_bytes())
+    }
 
     /// Move a file or folder. Creates the destination's parent folders.
     /// Fails if the destination exists, so nothing is ever overwritten.
@@ -125,8 +136,8 @@ impl Machine for LocalMachine {
         Ok(out)
     }
 
-    fn read_to_string(&self, path: &Path) -> io::Result<String> {
-        std::fs::read_to_string(self.abs(path))
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        std::fs::read(self.abs(path))
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -156,7 +167,7 @@ impl Machine for LocalMachine {
             .collect())
     }
 
-    fn write(&self, path: &Path, contents: &str) -> io::Result<()> {
+    fn write_bytes(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
         let path = self.abs(path);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -218,13 +229,13 @@ impl Machine for LocalMachine {
 
 /// Write a new file readable only by its owner, as ssh and Claude Code
 /// keep theirs.
-fn write_private(path: &Path, contents: &str) -> io::Result<()> {
+fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(contents.as_bytes())
+    options.open(path)?.write_all(contents)
 }
 
 /// Field 22 (start time) of a `/proc/<pid>/stat` line. Field 2 is the

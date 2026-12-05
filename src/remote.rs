@@ -388,9 +388,8 @@ impl Machine for RemoteMachine {
         Ok(entries)
     }
 
-    fn read_to_string(&self, path: &Path) -> io::Result<String> {
-        let out = self.run_ok(READ, &[&path_arg(path)], None)?;
-        String::from_utf8(out).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.run_ok(READ, &[&path_arg(path)], None)
     }
 
     fn filter_lines(&self, files: &[PathBuf], filter: &LineFilter) -> io::Result<Vec<Filtered>> {
@@ -436,8 +435,8 @@ impl Machine for RemoteMachine {
             .is_ok_and(|o| o.status.success())
     }
 
-    fn write(&self, path: &Path, contents: &str) -> io::Result<()> {
-        self.run_ok(WRITE, &[&path_arg(path)], Some(contents.as_bytes()))
+    fn write_bytes(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+        self.run_ok(WRITE, &[&path_arg(path)], Some(contents))
             .map(drop)
     }
 

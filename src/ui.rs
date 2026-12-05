@@ -6,6 +6,7 @@ use crate::machine::Machine;
 use crate::machines::{self, SshConfig};
 use crate::ops;
 use crate::remote::{Reach, RemoteMachine};
+use crate::transfer::{self, Done, Plan, Verdict};
 use crate::tree::{self, Node, Row, View};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -48,6 +49,10 @@ const HELP: &[(&str, &str)] = &[
     ("a", "archive: hide from claude --resume, can be restored"),
     ("u", "restore an archived conversation"),
     ("d", "delete for good, after a confirmation"),
+    (
+        "t",
+        "transfer: pick a project folder, then confirm the plan",
+    ),
     ("A", "show or hide archived conversations"),
     ("?", "show or hide this help"),
     ("Esc", "clear the selection"),
@@ -136,6 +141,18 @@ struct Confirm {
     targets: Vec<Session>,
 }
 
+/// A transfer being set up: the target folder browser, then the plan.
+struct Transfer {
+    sessions: Vec<Session>,
+    /// The folder shown in the browser, an absolute path on the target.
+    folder: String,
+    /// Its subfolders.
+    entries: Vec<String>,
+    list: ListState,
+    /// Once a folder is chosen: what will happen to each conversation.
+    plans: Option<Vec<(Session, Result<Plan, String>)>>,
+}
+
 /// One machine's conversations and tree.
 struct Pane {
     machine: Rc<dyn Machine>,
@@ -194,6 +211,7 @@ enum Msg {
 
 pub struct App {
     confirm: Option<Confirm>,
+    transfer: Option<Transfer>,
     dialog: Option<Dialog>,
     focus: Focus,
     /// The ssh config, and the machines shown besides `local`.
@@ -229,6 +247,7 @@ impl App {
         let (tx, rx) = channel();
         let mut app = Self {
             confirm: None,
+            transfer: None,
             dialog: None,
             focus: Focus::Tree,
             ssh,
@@ -291,6 +310,10 @@ impl App {
                 self.dialog_key(dialog, key.code);
                 continue;
             }
+            if let Some(t) = self.transfer.take() {
+                self.transfer_key(t, key.code);
+                continue;
+            }
             if let Some(confirm) = self.confirm.take() {
                 if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
                     self.run_action(confirm.action, confirm.targets);
@@ -336,6 +359,7 @@ impl App {
                 }
                 KeyCode::Char('a') => self.request(Action::Archive),
                 KeyCode::Char('u') => self.request(Action::Restore),
+                KeyCode::Char('t') => self.start_transfer(),
                 KeyCode::Char('A') => {
                     self.show_archived = !self.show_archived;
                     self.pane.root = tree::build(&self.pane.sessions, self.show_archived);
@@ -1088,6 +1112,156 @@ impl App {
         );
     }
 
+    /// Start a transfer of the selection, or of the conversation under the
+    /// cursor. The browser opens at their project folder, or the nearest
+    /// folder above it that exists.
+    fn start_transfer(&mut self) {
+        let sessions: Vec<Session> = self.targets().into_iter().filter(|s| !s.archived).collect();
+        let Some(first) = sessions.first() else {
+            self.set_status("Select a conversation that is not archived first.", true);
+            return;
+        };
+        let project = first.project_path.clone();
+        let mut folder = Path::new(&project);
+        while !folder.is_absolute() || !self.pane.machine.exists(folder) {
+            match folder.parent() {
+                Some(parent) => folder = parent,
+                None => {
+                    folder = Path::new("/");
+                    break;
+                }
+            }
+        }
+        let mut t = Transfer {
+            folder: folder.to_string_lossy().into_owned(),
+            sessions,
+            entries: Vec::new(),
+            list: ListState::default(),
+            plans: None,
+        };
+        self.browse(&mut t, None);
+        self.transfer = Some(t);
+    }
+
+    /// List the browser's folder, with the cursor on `select` if given.
+    fn browse(&mut self, t: &mut Transfer, select: Option<&str>) {
+        match self.pane.machine.list_dir(Path::new(&t.folder)) {
+            Ok(entries) => {
+                let mut names: Vec<String> = entries
+                    .into_iter()
+                    .filter(|e| e.is_dir && !e.name.starts_with('.'))
+                    .map(|e| e.name)
+                    .collect();
+                names.sort_by_key(|n| n.to_lowercase());
+                t.entries = names;
+            }
+            Err(e) => {
+                t.entries = Vec::new();
+                self.set_status(&format!("Cannot list {}: {e}", t.folder), true);
+            }
+        }
+        let i = select
+            .and_then(|name| t.entries.iter().position(|n| n == name))
+            .unwrap_or(0);
+        t.list.select((!t.entries.is_empty()).then_some(i));
+    }
+
+    fn transfer_key(&mut self, mut t: Transfer, code: KeyCode) {
+        if let Some(plans) = t.plans.take() {
+            if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                self.run_transfer(plans);
+            } else {
+                self.set_status("Transfer cancelled.", false);
+            }
+            return;
+        }
+        let i = t.list.selected().unwrap_or(0);
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.set_status("Transfer cancelled.", false);
+                return;
+            }
+            KeyCode::Char('j') | KeyCode::Down if i + 1 < t.entries.len() => {
+                t.list.select(Some(i + 1))
+            }
+            KeyCode::Char('k') | KeyCode::Up => t.list.select(Some(i.saturating_sub(1))),
+            KeyCode::Char('l') | KeyCode::Right => {
+                if let Some(name) = t.entries.get(i) {
+                    t.folder = Path::new(&t.folder)
+                        .join(name)
+                        .to_string_lossy()
+                        .into_owned();
+                    self.browse(&mut t, None);
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                let path = PathBuf::from(&t.folder);
+                if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                    let name = name.to_string_lossy().into_owned();
+                    t.folder = parent.to_string_lossy().into_owned();
+                    self.browse(&mut t, Some(&name));
+                }
+            }
+            KeyCode::Enter => {
+                let m = self.pane.machine.as_ref();
+                t.plans = Some(
+                    t.sessions
+                        .iter()
+                        .map(|s| {
+                            let plan =
+                                transfer::plan(m, s, m, &t.folder).map_err(|e| e.to_string());
+                            (s.clone(), plan)
+                        })
+                        .collect(),
+                );
+            }
+            _ => {}
+        }
+        self.transfer = Some(t);
+    }
+
+    /// Carry out a confirmed plan. The user saw any "older" warning in it.
+    fn run_transfer(&mut self, plans: Vec<(Session, Result<Plan, String>)>) {
+        let m = self.pane.machine.clone();
+        let mut done = Vec::new();
+        let mut failed = Vec::new();
+        for (s, plan) in &plans {
+            let result = match plan {
+                Ok(plan) => {
+                    transfer::execute(m.as_ref(), plan, m.as_ref(), true).map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e.clone()),
+            };
+            match result {
+                Ok(d) => done.push(d),
+                Err(e) => failed.push(format!("\"{}\": {e}", s.title)),
+            }
+        }
+        let count = |f: fn(&Done) -> bool| done.iter().filter(|d| f(d)).count();
+        let mut parts = Vec::new();
+        for (n, what) in [
+            (count(|d| *d == Done::Copied), "copied"),
+            (count(|d| *d == Done::Replaced), "replaced"),
+            (count(|d| matches!(d, Done::KeptBoth(_))), "kept both"),
+            (count(|d| *d == Done::Same), "already there"),
+        ] {
+            if n > 0 {
+                parts.push(format!("{n} {what}"));
+            }
+        }
+        let mut message = format!("Transfer: {}.", parts.join(", "));
+        if parts.is_empty() {
+            message = "Nothing transferred.".to_string();
+        }
+        if let Some(first) = failed.first() {
+            message.push_str(&format!(" {} failed. First: {first}", failed.len()));
+        }
+        self.pane.marked.clear();
+        let near = self.current_folder().unwrap_or_default();
+        self.reload(&near);
+        self.set_status(&message, !failed.is_empty());
+    }
+
     /// The folder under the cursor, or the project of the conversation under it.
     fn current_folder(&self) -> Option<String> {
         match self.pane.rows.get(self.selected())? {
@@ -1243,8 +1417,19 @@ impl App {
             .highlight_style(cursor_style(self.focus == Focus::Tree));
         f.render_stateful_widget(tree_list, tree_area, &mut self.pane.list);
 
-        f.render_widget(self.preview(), preview);
+        match &mut self.transfer {
+            Some(t) => draw_browser(f, t, self.pane.machine.name(), preview),
+            None => f.render_widget(self.preview(), preview),
+        }
 
+        if let Some(Transfer {
+            plans: Some(plans),
+            folder,
+            ..
+        }) = &self.transfer
+        {
+            draw_plan(f, plans, self.pane.machine.name(), folder);
+        }
         if let Some(confirm) = &self.confirm {
             draw_confirm(f, confirm);
         }
@@ -1682,6 +1867,107 @@ fn draw_confirm(f: &mut ratatui::Frame, confirm: &Confirm) {
                 .title(format!(" {} ", confirm.action.verb()))
                 .title_bottom(" y: yes · any other key: cancel "),
         ),
+        rect,
+    );
+}
+
+/// The target folder browser, in place of the preview.
+fn draw_browser(f: &mut ratatui::Frame, t: &mut Transfer, machine: &str, area: Rect) {
+    let n = t.sessions.len();
+    let [head, body] = Layout::vertical([Constraint::Length(5), Constraint::Fill(1)]).areas(area);
+    let what = if n == 1 {
+        format!("\"{}\"", t.sessions[0].title)
+    } else {
+        format!("{n} conversations")
+    };
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(format!("Transfer {what} into:")),
+            Line::from(format!("{machine}:{}", t.folder))
+                .bold()
+                .fg(Color::Cyan),
+        ])
+        .wrap(Wrap { trim: false })
+        .block(Block::bordered().title(" Transfer ")),
+        head,
+    );
+    let items: Vec<ListItem> = t
+        .entries
+        .iter()
+        .map(|e| ListItem::new(format!("{e}/")))
+        .collect();
+    let list = List::new(items)
+        .block(
+            Block::bordered()
+                .title(" Folders ")
+                .title_bottom(" l open · h up · Enter: into the folder above · Esc cancel "),
+        )
+        .highlight_style(cursor_style(true));
+    f.render_stateful_widget(list, body, &mut t.list);
+}
+
+/// What a transfer will do, to confirm with y.
+fn draw_plan(
+    f: &mut ratatui::Frame,
+    plans: &[(Session, Result<Plan, String>)],
+    machine: &str,
+    folder: &str,
+) {
+    let area = f.area();
+    let width = area.width.saturating_sub(8).min(100);
+    let room = area.height.saturating_sub(10) as usize / 2;
+    let shown = plans.len().min(room.max(1));
+    let height = (shown * 2 + 7).min(area.height as usize) as u16;
+    let rect = centered(area, width, height);
+
+    let older = plans
+        .iter()
+        .any(|(_, p)| matches!(p, Ok(p) if p.verdict == Verdict::Older));
+    let mut lines = vec![
+        Line::from(format!("Transfer into {machine}:{folder}?")).bold(),
+        Line::default(),
+    ];
+    for (s, plan) in &plans[..shown] {
+        lines.push(Line::from(vec![
+            Span::raw("• "),
+            Span::raw(s.title.clone()).bold(),
+        ]));
+        let (text, color) = match plan {
+            Ok(p) => match p.verdict {
+                Verdict::New => ("copy".to_string(), Color::Green),
+                Verdict::Newer => (
+                    "replace the older copy there (it is archived first)".to_string(),
+                    Color::Green,
+                ),
+                Verdict::Older => (
+                    "⚠ the copy there is NEWER; replacing it loses its new lines (it is archived first)"
+                        .to_string(),
+                    Color::Red,
+                ),
+                Verdict::Identical => ("already there; nothing to do".to_string(), Color::DarkGray),
+                Verdict::Diverged => (
+                    "the copies went different ways: keep both, the incoming one renamed sai-movefrom-…"
+                        .to_string(),
+                    Color::Yellow,
+                ),
+            },
+            Err(e) => (format!("✗ skipped: {e}"), Color::Red),
+        };
+        lines.push(Line::from(format!("  {text}")).fg(color));
+    }
+    if shown < plans.len() {
+        lines.push(Line::from(format!("…and {} more", plans.len() - shown)).dim());
+    }
+    let bottom = if older {
+        " y: yes, also replace newer copies · any other key: cancel "
+    } else {
+        " y: yes · any other key: cancel "
+    };
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title(" transfer ").title_bottom(bottom)),
         rect,
     );
 }
