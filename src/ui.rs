@@ -2,6 +2,7 @@
 
 use crate::claude_store::{self, Session};
 use crate::machine::Machine;
+use crate::machines::{self, SshConfig};
 use crate::ops;
 use crate::tree::{self, Node, Row, View};
 use ratatui::DefaultTerminal;
@@ -18,6 +19,9 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const HELP: &[(&str, &str)] = &[
+    ("Tab", "switch between machines and conversations"),
+    ("n", "add a machine"),
+    ("x", "remove the machine under the cursor"),
     ("j / ↓", "move down"),
     ("k / ↑", "move up"),
     ("l / →", "expand folder"),
@@ -79,6 +83,31 @@ impl Action {
     }
 }
 
+/// Which column the keys act on.
+#[derive(Clone, Copy, PartialEq)]
+enum Focus {
+    Machines,
+    Tree,
+}
+
+/// The steps of adding and removing a machine.
+enum Dialog {
+    /// Pick an ssh host to add. Choice 0 is "type an address".
+    Pick { hosts: Vec<String>, list: ListState },
+    /// Type `user@host:port`.
+    Address { text: String },
+    /// Type a nickname. `host` is the existing ssh host it is for, if any.
+    Nickname {
+        text: String,
+        host: Option<String>,
+        options: Vec<String>,
+    },
+    /// Ask to add the Include line to `~/.ssh/config`, then add the machine.
+    AskInclude { alias: String, options: Vec<String> },
+    /// Confirm removing a machine.
+    Remove { alias: String, by_sai: bool },
+}
+
 /// An action waiting for the user to confirm it, with the dry-run list.
 struct Confirm {
     action: Action,
@@ -89,6 +118,14 @@ pub struct App {
     /// Selected conversations, by file.
     marked: HashSet<PathBuf>,
     confirm: Option<Confirm>,
+    dialog: Option<Dialog>,
+    focus: Focus,
+    /// The ssh config, and the machines shown besides `local`.
+    ssh: SshConfig,
+    shown: Vec<String>,
+    /// Cursor in the machines column. 0 is `local`.
+    machine_list: ListState,
+    /// This computer.
     machine: Box<dyn Machine>,
     sessions: Vec<Session>,
     show_archived: bool,
@@ -108,9 +145,16 @@ impl App {
         let root = tree::build(&sessions, false);
         let collapsed = tree::initially_collapsed(&root);
         let missing = missing_projects(machine.as_ref(), &sessions);
+        let ssh = machines::read_ssh_config(machine.as_ref());
+        let shown = machines::load_shown(machine.as_ref());
         let mut app = Self {
             marked: HashSet::new(),
             confirm: None,
+            dialog: None,
+            focus: Focus::Tree,
+            ssh,
+            shown,
+            machine_list: ListState::default().with_selected(Some(0)),
             machine,
             sessions,
             show_archived: false,
@@ -141,6 +185,10 @@ impl App {
                 continue;
             }
             self.status = None;
+            if let Some(dialog) = self.dialog.take() {
+                self.dialog_key(dialog, key.code);
+                continue;
+            }
             if let Some(confirm) = self.confirm.take() {
                 if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
                     self.run_action(confirm.action, confirm.targets);
@@ -153,6 +201,10 @@ impl App {
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Esc if !self.marked.is_empty() => self.marked.clear(),
                 KeyCode::Esc => return Ok(()),
+                KeyCode::Tab | KeyCode::BackTab => self.switch_focus(),
+                KeyCode::Char('n') => self.start_add(),
+                KeyCode::Char('?') => self.help = true,
+                _ if self.focus == Focus::Machines => self.machines_key(key.code),
                 KeyCode::Enter => self.resume(terminal)?,
                 KeyCode::Char(' ') => self.toggle_mark(),
                 KeyCode::Char('M') => self.mark_missing(),
@@ -176,9 +228,236 @@ impl App {
                     self.root = tree::build(&self.sessions, self.show_archived);
                     self.refresh_rows(self.current_folder());
                 }
-                KeyCode::Char('?') => self.help = true,
                 _ => {}
             }
+        }
+    }
+
+    /// The selected machine's ssh alias, or `None` for `local`.
+    fn selected_machine(&self) -> Option<&str> {
+        let i = self.machine_list.selected().unwrap_or(0);
+        i.checked_sub(1)
+            .and_then(|i| self.shown.get(i))
+            .map(String::as_str)
+    }
+
+    fn switch_focus(&mut self) {
+        self.focus = match self.focus {
+            Focus::Tree => Focus::Machines,
+            // Remote trees come with browsing remote machines.
+            Focus::Machines if self.selected_machine().is_some() => {
+                self.set_status("Browsing remote machines is not built yet.", true);
+                Focus::Machines
+            }
+            Focus::Machines => Focus::Tree,
+        };
+    }
+
+    fn machines_key(&mut self, code: KeyCode) {
+        let last = self.shown.len();
+        let i = self.machine_list.selected().unwrap_or(0);
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => self.machine_list.select(Some((i + 1).min(last))),
+            KeyCode::Char('k') | KeyCode::Up => self.machine_list.select(Some(i.saturating_sub(1))),
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => self.switch_focus(),
+            KeyCode::Char('x') => match self.selected_machine() {
+                None => self.set_status("local is always shown.", true),
+                Some(alias) => {
+                    let by_sai = self.ssh.get(alias).is_some_and(|h| h.by_sai);
+                    self.dialog = Some(Dialog::Remove {
+                        alias: alias.to_string(),
+                        by_sai,
+                    });
+                }
+            },
+            _ => {}
+        }
+    }
+
+    /// Start adding a machine: pick an ssh host, or type an address.
+    fn start_add(&mut self) {
+        let hosts = self
+            .ssh
+            .hosts
+            .iter()
+            .map(|h| h.alias.clone())
+            .filter(|a| !self.shown.contains(a))
+            .collect();
+        self.dialog = Some(Dialog::Pick {
+            hosts,
+            list: ListState::default().with_selected(Some(0)),
+        });
+    }
+
+    /// Handle a key in a dialog. The dialog is put back unless it ended.
+    fn dialog_key(&mut self, dialog: Dialog, code: KeyCode) {
+        if code == KeyCode::Esc {
+            self.set_status("Cancelled.", false);
+            return;
+        }
+        let next = match dialog {
+            Dialog::Pick { hosts, mut list } => {
+                let i = list.selected().unwrap_or(0);
+                match code {
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        list.select(Some((i + 1).min(hosts.len())))
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => list.select(Some(i.saturating_sub(1))),
+                    KeyCode::Enter if i == 0 => {
+                        self.dialog = Some(Dialog::Address {
+                            text: String::new(),
+                        });
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        let alias = hosts[i - 1].clone();
+                        let options = self
+                            .ssh
+                            .get(&alias)
+                            .map(machines::copy_options)
+                            .unwrap_or_default();
+                        self.dialog = Some(Dialog::Nickname {
+                            text: String::new(),
+                            host: Some(alias),
+                            options,
+                        });
+                        return;
+                    }
+                    _ => {}
+                }
+                Dialog::Pick { hosts, list }
+            }
+            Dialog::Address { mut text } => {
+                if code == KeyCode::Enter {
+                    match machines::parse_target(&text) {
+                        Some(options) => {
+                            self.dialog = Some(Dialog::Nickname {
+                                text: String::new(),
+                                host: None,
+                                options,
+                            });
+                            return;
+                        }
+                        None => self.set_status(
+                            "Type it as user@host:port, for example apu@10.0.0.5:22.",
+                            true,
+                        ),
+                    }
+                } else {
+                    edit_text(&mut text, code);
+                }
+                Dialog::Address { text }
+            }
+            Dialog::Nickname {
+                mut text,
+                host,
+                options,
+            } => {
+                if code != KeyCode::Enter {
+                    edit_text(&mut text, code);
+                    Dialog::Nickname {
+                        text,
+                        host,
+                        options,
+                    }
+                } else if text.is_empty() {
+                    match host {
+                        // No nickname: show the ssh host under its own name.
+                        Some(alias) => return self.show_machine(alias, None),
+                        None => {
+                            self.set_status("Give the new machine a nickname.", true);
+                            Dialog::Nickname {
+                                text,
+                                host,
+                                options,
+                            }
+                        }
+                    }
+                } else if let Some(why) = machines::check_alias(&self.ssh, &text) {
+                    self.set_status(&format!("Cannot use \"{text}\": {why}."), true);
+                    Dialog::Nickname {
+                        text,
+                        host,
+                        options,
+                    }
+                } else if !self.ssh.includes_sai_conf {
+                    Dialog::AskInclude {
+                        alias: text,
+                        options,
+                    }
+                } else {
+                    return self.write_machine(text, options);
+                }
+            }
+            Dialog::AskInclude { alias, options } => {
+                if !matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    self.set_status("Not changed, so the nickname is not saved.", true);
+                    return;
+                }
+                match machines::add_include(self.machine.as_ref()) {
+                    Ok(_) => return self.write_machine(alias, options),
+                    Err(e) => {
+                        self.set_status(&format!("Cannot change ~/.ssh/config: {e}"), true);
+                        return;
+                    }
+                }
+            }
+            Dialog::Remove { alias, by_sai } => {
+                if matches!(code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    self.remove_machine(&alias, by_sai);
+                } else {
+                    self.set_status("Cancelled.", false);
+                }
+                return;
+            }
+        };
+        self.dialog = Some(next);
+    }
+
+    /// Write a nickname to sai.conf and show it.
+    fn write_machine(&mut self, alias: String, options: Vec<String>) {
+        match machines::add_host(self.machine.as_ref(), &alias, &options) {
+            Ok(()) => {
+                self.ssh = machines::read_ssh_config(self.machine.as_ref());
+                let note = format!("`ssh {alias}` works in your shell too.");
+                self.show_machine(alias, Some(note));
+            }
+            Err(e) => self.set_status(&format!("Cannot write ~/{}: {e}", machines::SAI_CONF), true),
+        }
+    }
+
+    /// Add a machine to the list and save the list.
+    fn show_machine(&mut self, alias: String, note: Option<String>) {
+        self.shown.push(alias.clone());
+        self.machine_list.select(Some(self.shown.len()));
+        self.focus = Focus::Machines;
+        match machines::save_shown(self.machine.as_ref(), &self.shown) {
+            Ok(()) => {
+                let mut text = format!("Added {alias}.");
+                if let Some(note) = note {
+                    text = format!("{text} {note}");
+                }
+                self.set_status(&text, false);
+            }
+            Err(e) => self.set_status(&format!("Cannot save the machine list: {e}"), true),
+        }
+    }
+
+    fn remove_machine(&mut self, alias: &str, by_sai: bool) {
+        if by_sai && let Err(e) = machines::remove_host(self.machine.as_ref(), alias) {
+            self.set_status(
+                &format!("Cannot change ~/{}: {e}", machines::SAI_CONF),
+                true,
+            );
+            return;
+        }
+        self.ssh = machines::read_ssh_config(self.machine.as_ref());
+        self.shown.retain(|a| a != alias);
+        let i = self.machine_list.selected().unwrap_or(0);
+        self.machine_list.select(Some(i.min(self.shown.len())));
+        match machines::save_shown(self.machine.as_ref(), &self.shown) {
+            Ok(()) => self.set_status(&format!("Removed {alias}."), false),
+            Err(e) => self.set_status(&format!("Cannot save the machine list: {e}"), true),
         }
     }
 
@@ -439,9 +718,18 @@ impl App {
         ])
         .areas(f.area());
 
-        let machine_list = List::new([ListItem::new(format!("● {}", self.machine.name()))])
-            .block(Block::bordered().title(" Machines "));
-        f.render_widget(machine_list, machines);
+        self.draw_machines(f, machines);
+        if let Some(alias) = self.selected_machine() {
+            let alias = alias.to_string();
+            self.draw_remote(f, &alias, tree_area, preview);
+            if let Some(dialog) = &self.dialog {
+                self.draw_dialog(f, dialog);
+            }
+            if self.help {
+                self.draw_help(f);
+            }
+            return;
+        }
 
         let items: Vec<ListItem> = self.rows.iter().map(|r| self.row_item(r)).collect();
         let mut filters = String::new();
@@ -467,7 +755,7 @@ impl App {
         }
         let tree_list = List::new(items)
             .block(block)
-            .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+            .highlight_style(cursor_style(self.focus == Focus::Tree));
         f.render_stateful_widget(tree_list, tree_area, &mut self.list);
 
         f.render_widget(self.preview(), preview);
@@ -475,9 +763,164 @@ impl App {
         if let Some(confirm) = &self.confirm {
             draw_confirm(f, confirm);
         }
+        if let Some(dialog) = &self.dialog {
+            self.draw_dialog(f, dialog);
+        }
         if self.help {
             self.draw_help(f);
         }
+    }
+
+    fn draw_machines(&mut self, f: &mut ratatui::Frame, area: Rect) {
+        let mut items = vec![ListItem::new(self.machine.name().to_string())];
+        for alias in &self.shown {
+            if self.ssh.get(alias).is_some() {
+                items.push(ListItem::new(alias.clone()));
+            } else {
+                items.push(ListItem::new(format!("✗ {alias}")).fg(Color::Red));
+            }
+        }
+        let list = List::new(items)
+            .block(Block::bordered().title(" Machines "))
+            .highlight_style(cursor_style(self.focus == Focus::Machines));
+        f.render_stateful_widget(list, area, &mut self.machine_list);
+    }
+
+    /// The tree and preview columns for a remote machine: its ssh settings.
+    fn draw_remote(&self, f: &mut ratatui::Frame, alias: &str, tree_area: Rect, preview: Rect) {
+        let mut block = Block::bordered().title(format!(" {alias} · ? help "));
+        if let Some((text, error)) = &self.status {
+            let color = if *error { Color::Red } else { Color::Green };
+            block = block.title_bottom(Line::from(format!(" {text} ")).fg(color));
+        }
+        let text = vec![
+            Line::from("Browsing conversations on other machines is not built yet."),
+            Line::default(),
+            Line::from("n: add a machine · x: remove this one").dim(),
+        ];
+        f.render_widget(
+            Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
+            tree_area,
+        );
+
+        let mut lines = vec![Line::from(alias.to_string()).bold(), Line::default()];
+        match self.ssh.get(alias) {
+            Some(host) => {
+                lines.push(Line::from(format!("from ~/{}", host.file.display())).dim());
+                lines.push(Line::default());
+                lines.extend(host.options.iter().map(|o| Line::from(o.clone())));
+            }
+            None => lines
+                .push(Line::from("✗ No ssh host with this name. Remove it with x.").fg(Color::Red)),
+        }
+        f.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(Block::bordered().title(" ssh ")),
+            preview,
+        );
+    }
+
+    fn draw_dialog(&self, f: &mut ratatui::Frame, dialog: &Dialog) {
+        let input = |text: &str| {
+            Line::from(vec![
+                Span::raw("› "),
+                Span::raw(text.to_string()),
+                Span::raw("█"),
+            ])
+        };
+        let (title, lines, keys): (&str, Vec<Line>, &str) = match dialog {
+            Dialog::Pick { hosts, list } => {
+                let mut items = vec![ListItem::new("Type an address (user@host:port)…").italic()];
+                items.extend(hosts.iter().map(|h| ListItem::new(h.clone())));
+                let height = (items.len() as u16 + 2).min(f.area().height);
+                let area = centered(f.area(), 60, height);
+                let mut list = *list;
+                f.render_widget(Clear, area);
+                f.render_stateful_widget(
+                    List::new(items)
+                        .block(
+                            Block::bordered()
+                                .title(" Add a machine ")
+                                .title_bottom(" Enter: choose · Esc: cancel "),
+                        )
+                        .highlight_style(cursor_style(true)),
+                    area,
+                    &mut list,
+                );
+                return;
+            }
+            Dialog::Address { text } => (
+                " Add a machine ",
+                vec![
+                    Line::from("Address, as user@host:port (user and port optional):"),
+                    Line::default(),
+                    input(text),
+                ],
+                " Enter: next · Esc: cancel ",
+            ),
+            Dialog::Nickname { text, host, .. } => {
+                let mut lines = vec![];
+                match host {
+                    Some(h) => {
+                        lines.push(Line::from(format!("Nickname for {h}, for example desk.")));
+                        lines.push(Line::from("Leave it empty to keep the ssh name.").dim());
+                    }
+                    None => lines.push(Line::from("Nickname for the machine, for example desk.")),
+                }
+                lines.push(
+                    Line::from("It is saved as an ssh host, so `ssh <nickname>` works too.").dim(),
+                );
+                lines.push(Line::default());
+                lines.push(input(text));
+                (" Nickname ", lines, " Enter: add · Esc: cancel ")
+            }
+            Dialog::AskInclude { alias, .. } => (
+                " Change ~/.ssh/config? ",
+                vec![
+                    Line::from(format!(
+                        "To save \"{alias}\", sai writes it to ~/{}.",
+                        machines::SAI_CONF
+                    )),
+                    Line::from("ssh reads that file only if ~/.ssh/config includes it."),
+                    Line::default(),
+                    Line::from("Add this line at the top of ~/.ssh/config?"),
+                    Line::from(format!("  {}", machines::INCLUDE_LINE)).bold(),
+                    Line::default(),
+                    Line::from("A backup is made first: ~/.ssh/config.sai-backup-<time>.").dim(),
+                    Line::from("Your own hosts are never edited.").dim(),
+                ],
+                " y: yes · any other key: no ",
+            ),
+            Dialog::Remove { alias, by_sai } => {
+                let mut lines = vec![
+                    Line::from(format!("Remove {alias} from sai?")).bold(),
+                    Line::default(),
+                ];
+                if *by_sai {
+                    lines.push(Line::from(format!(
+                        "Its Host entry in ~/{} is deleted too.",
+                        machines::SAI_CONF
+                    )));
+                } else {
+                    lines.push(Line::from("Your ssh config is not changed.").dim());
+                }
+                lines.push(Line::from("Conversations on the machine are not touched.").dim());
+                (
+                    " Remove machine ",
+                    lines,
+                    " y: yes · any other key: cancel ",
+                )
+            }
+        };
+        let area = centered(f.area(), 70, lines.len() as u16 + 2);
+        f.render_widget(Clear, area);
+        f.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(Block::bordered().title(title).title_bottom(keys)),
+            area,
+        );
     }
 
     fn row_item(&self, row: &Row) -> ListItem<'static> {
@@ -693,6 +1136,26 @@ fn missing_projects(machine: &dyn Machine, sessions: &[Session]) -> HashSet<Stri
         .filter(|p| !machine.exists(Path::new(p)))
         .map(str::to_string)
         .collect()
+}
+
+/// The cursor: reversed in the column the keys act on, bold in the other.
+fn cursor_style(focused: bool) -> Style {
+    if focused {
+        Style::new().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    }
+}
+
+/// Typing in a text field.
+fn edit_text(text: &mut String, code: KeyCode) {
+    match code {
+        KeyCode::Char(c) => text.push(c),
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        _ => {}
+    }
 }
 
 fn plural(n: usize) -> &'static str {

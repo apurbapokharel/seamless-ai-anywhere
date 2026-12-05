@@ -30,6 +30,11 @@ pub trait Machine {
     /// a relative path is relative to the home folder.
     fn exists(&self, path: &Path) -> bool;
 
+    /// Write a whole file, replacing it if it exists. Creates parent folders.
+    /// The new content is written to a temporary file first and then moved
+    /// into place, so a crash never leaves a half-written file.
+    fn write(&self, path: &Path, contents: &str) -> io::Result<()>;
+
     /// Move a file or folder. Creates the destination's parent folders.
     /// Fails if the destination exists, so nothing is ever overwritten.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
@@ -95,6 +100,22 @@ impl Machine for LocalMachine {
         self.abs(path).exists()
     }
 
+    fn write(&self, path: &Path, contents: &str) -> io::Result<()> {
+        let path = self.abs(path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(".sai-tmp");
+        let tmp = PathBuf::from(tmp);
+        write_private(&tmp, contents)?;
+        // Keep the permissions of the file being replaced (ssh is strict about them).
+        if let Ok(meta) = std::fs::metadata(&path) {
+            std::fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        std::fs::rename(&tmp, &path)
+    }
+
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let (from, to) = (self.abs(from), self.abs(to));
         if to.exists() {
@@ -137,6 +158,17 @@ impl Machine for LocalMachine {
             .status()
             .is_ok_and(|s| s.success())
     }
+}
+
+/// Write a new file readable only by its owner, as ssh and Claude Code
+/// keep theirs.
+fn write_private(path: &Path, contents: &str) -> io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(contents.as_bytes())
 }
 
 /// Field 22 (start time) of a `/proc/<pid>/stat` line. Field 2 is the
