@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use std::collections::HashSet;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const HELP: &[(&str, &str)] = &[
@@ -22,20 +22,70 @@ const HELP: &[(&str, &str)] = &[
     ("h / ←", "collapse folder, or go to parent"),
     ("g / G", "go to top / bottom"),
     ("m", "show only projects whose folder is missing"),
+    ("space", "select a conversation, or all in a project"),
+    (
+        "M",
+        "select every conversation in projects with a missing folder",
+    ),
     ("a", "archive: hide from claude --resume, can be restored"),
     ("u", "restore an archived conversation"),
+    ("d", "delete for good, after a confirmation"),
     ("A", "show or hide archived conversations"),
     ("?", "show or hide this help"),
-    ("q / Esc", "quit"),
+    ("Esc", "clear the selection"),
+    ("q", "quit"),
 ];
 
 const LEGEND: &[(&str, &str)] = &[
     ("✗", "project folder no longer exists"),
     ("●", "open in a running Claude"),
+    ("✓", "selected"),
     ("grey", "archived"),
 ];
 
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Archive,
+    Restore,
+    Delete,
+}
+
+impl Action {
+    fn verb(self) -> &'static str {
+        match self {
+            Action::Archive => "archive",
+            Action::Restore => "restore",
+            Action::Delete => "delete",
+        }
+    }
+
+    fn done(self) -> &'static str {
+        match self {
+            Action::Archive => "Archived",
+            Action::Restore => "Restored",
+            Action::Delete => "Deleted",
+        }
+    }
+
+    fn applies_to(self, s: &Session) -> bool {
+        match self {
+            Action::Archive => !s.archived,
+            Action::Restore => s.archived,
+            Action::Delete => true,
+        }
+    }
+}
+
+/// An action waiting for the user to confirm it, with the dry-run list.
+struct Confirm {
+    action: Action,
+    targets: Vec<Session>,
+}
+
 pub struct App {
+    /// Selected conversations, by file.
+    marked: HashSet<PathBuf>,
+    confirm: Option<Confirm>,
     machine: Box<dyn Machine>,
     sessions: Vec<Session>,
     show_archived: bool,
@@ -56,6 +106,8 @@ impl App {
         let collapsed = tree::initially_collapsed(&root);
         let missing = missing_projects(machine.as_ref(), &sessions);
         let mut app = Self {
+            marked: HashSet::new(),
+            confirm: None,
             machine,
             sessions,
             show_archived: false,
@@ -86,8 +138,21 @@ impl App {
                 continue;
             }
             self.status = None;
+            if let Some(confirm) = self.confirm.take() {
+                if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    self.run_action(confirm.action, confirm.targets);
+                } else {
+                    self.set_status("Cancelled.", false);
+                }
+                continue;
+            }
             match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                KeyCode::Char('q') => return Ok(()),
+                KeyCode::Esc if !self.marked.is_empty() => self.marked.clear(),
+                KeyCode::Esc => return Ok(()),
+                KeyCode::Char(' ') => self.toggle_mark(),
+                KeyCode::Char('M') => self.mark_missing(),
+                KeyCode::Char('d') => self.request(Action::Delete),
                 KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
                 KeyCode::Char('k') | KeyCode::Up => self.move_by(-1),
                 KeyCode::Char('g') | KeyCode::Home => self.list.select(Some(0)),
@@ -100,8 +165,8 @@ impl App {
                     self.only_missing = !self.only_missing;
                     self.refresh_rows(self.current_folder());
                 }
-                KeyCode::Char('a') => self.archive_or_restore(true),
-                KeyCode::Char('u') => self.archive_or_restore(false),
+                KeyCode::Char('a') => self.request(Action::Archive),
+                KeyCode::Char('u') => self.request(Action::Restore),
                 KeyCode::Char('A') => {
                     self.show_archived = !self.show_archived;
                     self.root = tree::build(&self.sessions, self.show_archived);
@@ -113,26 +178,121 @@ impl App {
         }
     }
 
-    fn archive_or_restore(&mut self, archive: bool) {
-        let Some(Row::Session { index, .. }) = self.rows.get(self.selected()) else {
-            self.set_status("Select a conversation first.", true);
-            return;
-        };
-        let s = self.sessions[*index].clone();
-        let result = if archive {
-            ops::archive(self.machine.as_ref(), &s)
-        } else {
-            ops::restore(self.machine.as_ref(), &s)
-        };
-        let verb = if archive { "archive" } else { "restore" };
-        match result {
-            Ok(()) => {
-                let done = if archive { "Archived" } else { "Restored" };
-                self.reload(&s.project_path);
-                self.set_status(&format!("{done}: {}", s.title), false);
-            }
-            Err(e) => self.set_status(&format!("Cannot {verb} \"{}\": {e}", s.title), true),
+    /// Conversations an action works on: the selection, or the one under the cursor.
+    fn targets(&self) -> Vec<Session> {
+        if !self.marked.is_empty() {
+            return self
+                .sessions
+                .iter()
+                .filter(|s| self.marked.contains(&s.file))
+                .cloned()
+                .collect();
         }
+        match self.rows.get(self.selected()) {
+            Some(Row::Session { index, .. }) => vec![self.sessions[*index].clone()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Start an action. Delete, and any action on a selection, asks first
+    /// with a dry-run list. Archive and restore of one conversation do not:
+    /// they can be undone.
+    fn request(&mut self, action: Action) {
+        let targets: Vec<Session> = self
+            .targets()
+            .into_iter()
+            .filter(|s| action.applies_to(s))
+            .collect();
+        if targets.is_empty() {
+            let why = match action {
+                Action::Restore => "Select an archived conversation first.",
+                _ => "Select a conversation first.",
+            };
+            self.set_status(why, true);
+            return;
+        }
+        if action == Action::Delete || !self.marked.is_empty() {
+            self.confirm = Some(Confirm { action, targets });
+        } else {
+            self.run_action(action, targets);
+        }
+    }
+
+    fn run_action(&mut self, action: Action, targets: Vec<Session>) {
+        let near = targets[0].project_path.clone();
+        let mut done = 0;
+        let mut failed = Vec::new();
+        for s in &targets {
+            let m = self.machine.as_ref();
+            let result = match action {
+                Action::Archive => ops::archive(m, s),
+                Action::Restore => ops::restore(m, s),
+                Action::Delete => ops::delete(m, s),
+            };
+            match result {
+                Ok(()) => done += 1,
+                Err(e) => failed.push(format!("\"{}\": {e}", s.title)),
+            }
+        }
+        self.marked.clear();
+        self.reload(&near);
+        let message = match (done, failed.as_slice()) {
+            (_, []) if targets.len() == 1 => format!("{}: {}", action.done(), targets[0].title),
+            (n, []) => format!("{} {n} conversations.", action.done()),
+            (0, [one]) => format!("Cannot {} {one}", action.verb()),
+            (n, errors) => format!(
+                "{} {n}; {} failed. First: {}",
+                action.done(),
+                errors.len(),
+                errors[0]
+            ),
+        };
+        self.set_status(&message, !failed.is_empty());
+    }
+
+    /// Select or unselect the conversation under the cursor, or all
+    /// conversations of the folder under the cursor.
+    fn toggle_mark(&mut self) {
+        let files: Vec<PathBuf> = match self.rows.get(self.selected()) {
+            Some(Row::Session { index, .. }) => vec![self.sessions[*index].file.clone()],
+            Some(Row::Folder { path, .. }) => self
+                .sessions
+                .iter()
+                .filter(|s| &s.project_path == path && (self.show_archived || !s.archived))
+                .map(|s| s.file.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        if files.iter().all(|f| self.marked.contains(f)) {
+            for f in &files {
+                self.marked.remove(f);
+            }
+        } else {
+            self.marked.extend(files);
+        }
+        if matches!(self.rows.get(self.selected()), Some(Row::Session { .. })) {
+            self.move_by(1);
+        }
+    }
+
+    /// Select every conversation in projects whose folder is missing.
+    fn mark_missing(&mut self) {
+        let files: Vec<PathBuf> = self
+            .sessions
+            .iter()
+            .filter(|s| self.missing.contains(&s.project_path))
+            .filter(|s| self.show_archived || !s.archived)
+            .map(|s| s.file.clone())
+            .collect();
+        let n = files.len();
+        self.marked.extend(files);
+        self.set_status(
+            &format!(
+                "Selected {n} conversation{} in projects with a missing folder.",
+                plural(n)
+            ),
+            false,
+        );
     }
 
     /// The folder under the cursor, or the project of the conversation under it.
@@ -242,10 +402,14 @@ impl App {
         if self.show_archived {
             filters.push_str(" · with archived");
         }
+        if !self.marked.is_empty() {
+            filters.push_str(&format!(" · {} selected", self.marked.len()));
+        }
         let active = self.sessions.iter().filter(|s| !s.archived).count();
         let title = format!(
-            " {}: {active} conversations{filters} · ? help ",
-            self.machine.name()
+            " {}: {active} conversation{}{filters} · ? help ",
+            self.machine.name(),
+            plural(active)
         );
         let mut block = Block::bordered().title(title);
         if let Some((text, error)) = &self.status {
@@ -259,6 +423,9 @@ impl App {
 
         f.render_widget(self.preview(), preview);
 
+        if let Some(confirm) = &self.confirm {
+            draw_confirm(f, confirm);
+        }
         if self.help {
             self.draw_help(f);
         }
@@ -290,6 +457,9 @@ impl App {
             Row::Session { index, .. } => {
                 let s = &self.sessions[*index];
                 let mut spans = vec![Span::raw(format!("{indent}  "))];
+                if self.marked.contains(&s.file) {
+                    spans.push(Span::raw("✓ ").fg(Color::Yellow).bold());
+                }
                 if s.open {
                     spans.push(Span::raw("● ").fg(Color::Green));
                 }
@@ -398,6 +568,72 @@ impl App {
             area,
         );
     }
+}
+
+/// The confirmation dialog, with the dry-run list of what will change.
+fn draw_confirm(f: &mut ratatui::Frame, confirm: &Confirm) {
+    let n = confirm.targets.len();
+    let (question, color) = match confirm.action {
+        Action::Delete => (
+            format!(
+                "Delete {n} conversation{} for good? This cannot be undone.",
+                plural(n)
+            ),
+            Color::Red,
+        ),
+        Action::Archive => (
+            format!(
+                "Archive {n} conversation{}? You can restore them later.",
+                plural(n)
+            ),
+            Color::Yellow,
+        ),
+        Action::Restore => (
+            format!("Restore {n} conversation{}?", plural(n)),
+            Color::Green,
+        ),
+    };
+    let area = f.area();
+    let width = area.width.saturating_sub(8).min(100);
+    // Two lines per conversation, plus question, total, blank lines and border.
+    let room = area.height.saturating_sub(10) as usize / 2;
+    let shown = n.min(room.max(1));
+    let height = (shown * 2 + 8).min(area.height as usize) as u16;
+    let rect = centered(area, width, height);
+
+    let mut lines = vec![Line::from(question).fg(color).bold(), Line::default()];
+    for s in &confirm.targets[..shown] {
+        let mut title = vec![Span::raw("• "), Span::raw(s.title.clone()).bold()];
+        if s.open {
+            title.push(Span::raw("  ● open, will be skipped").fg(Color::Green));
+        }
+        lines.push(Line::from(title));
+        let first = s.first_prompt.as_deref().unwrap_or("(no prompt)");
+        lines.push(
+            Line::from(format!(
+                "  {} · {} · {} · {first}",
+                s.project_path,
+                ago(s.modified),
+                size(s.size)
+            ))
+            .dim(),
+        );
+    }
+    if shown < n {
+        lines.push(Line::from(format!("…and {} more", n - shown)).dim());
+    }
+    let total: u64 = confirm.targets.iter().map(|s| s.size).sum();
+    lines.push(Line::default());
+    lines.push(Line::from(format!("Total: {}", size(total))).dim());
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(format!(" {} ", confirm.action.verb()))
+                .title_bottom(" y: yes · any other key: cancel "),
+        ),
+        rect,
+    );
 }
 
 /// Projects whose folder no longer exists on the machine.

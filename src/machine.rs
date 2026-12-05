@@ -34,6 +34,9 @@ pub trait Machine {
     /// Fails if the destination exists, so nothing is ever overwritten.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
 
+    /// Delete a file, or a folder and everything in it.
+    fn remove(&self, path: &Path) -> io::Result<()>;
+
     /// Whether process `pid` is running. When `start` is given, the process
     /// must also have that start time, so a reused pid does not count.
     fn process_alive(&self, pid: u32, start: Option<&str>) -> bool;
@@ -104,6 +107,15 @@ impl Machine for LocalMachine {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::rename(from, to)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        let path = self.abs(path);
+        if path.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        }
     }
 
     fn process_alive(&self, pid: u32, start: Option<&str>) -> bool {

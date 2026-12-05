@@ -48,6 +48,28 @@ pub fn restore(machine: &dyn Machine, session: &Session) -> Result<(), OpError> 
     move_session(machine, session, ARCHIVE_DIR, PROJECTS_DIR)
 }
 
+/// Delete a conversation and its sidecar folder for good.
+pub fn delete(machine: &dyn Machine, session: &Session) -> Result<(), OpError> {
+    // Only ever delete inside Claude's store or the archive.
+    let root = if session.archived {
+        ARCHIVE_DIR
+    } else {
+        PROJECTS_DIR
+    };
+    if !session.file.starts_with(root) || session.file.extension() != Some("jsonl".as_ref()) {
+        return Err(OpError::WrongState("it is not a conversation file"));
+    }
+    if open_sessions(machine)?.contains(&session.id) {
+        return Err(OpError::Open);
+    }
+    let sidecar = session.sidecar();
+    if machine.exists(&sidecar) {
+        machine.remove(&sidecar)?;
+    }
+    machine.remove(&session.file)?;
+    Ok(())
+}
+
 fn move_session(
     machine: &dyn Machine,
     session: &Session,

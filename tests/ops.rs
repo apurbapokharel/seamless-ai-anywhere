@@ -103,3 +103,39 @@ fn archive_never_overwrites_an_archived_copy() {
         Some("older archived copy")
     );
 }
+
+#[test]
+fn delete_removes_file_and_sidecar() {
+    let home = home_with_session();
+    let m = LocalMachine::new(home.path());
+
+    let s = list_sessions(&m).unwrap().remove(0);
+    ops::delete(&m, &s).unwrap();
+
+    assert_eq!(home.read(&format!("{PROJECT}/s1.jsonl")), None);
+    assert!(!home.path().join(PROJECT).join("s1").exists());
+    assert!(list_sessions(&m).unwrap().is_empty());
+}
+
+#[test]
+fn open_session_is_not_deleted() {
+    let home = home_with_session();
+    home.write(
+        &format!(".claude/sessions/{}.json", std::process::id()),
+        r#"{"sessionId":"s1"}"#,
+    );
+    let m = LocalMachine::new(home.path());
+
+    let s = list_sessions(&m).unwrap().remove(0);
+    assert!(matches!(ops::delete(&m, &s), Err(OpError::Open)));
+
+    assert_eq!(
+        home.read(&format!("{PROJECT}/s1.jsonl")).as_deref(),
+        Some(LINE)
+    );
+    assert_eq!(
+        home.read(&format!("{PROJECT}/s1/subagents/agent-1.jsonl"))
+            .as_deref(),
+        Some("subagent")
+    );
+}
