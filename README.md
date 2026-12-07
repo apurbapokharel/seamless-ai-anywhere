@@ -6,6 +6,8 @@ Claude Code keeps each conversation only on the machine where it ran. Switch fro
 
 It also cleans up: archive or delete old conversations, find the ones whose project folder is gone, and search everything you and Claude wrote, on every machine at once.
 
+https://github.com/user-attachments/assets/69f8466b-0823-410e-ba4e-6ac0d40dc766
+
 ## Install
 
 Linux and macOS.
