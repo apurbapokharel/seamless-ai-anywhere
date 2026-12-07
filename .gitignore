@@ -1,1 +1,5 @@
 /target
+
+# Private: design notes and agent rules stay local
+/docs/
+/CLAUDE.md

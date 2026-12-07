@@ -66,8 +66,6 @@ Your machines come from the hosts in your `~/.ssh/config`. Press `n` to add a ma
 
 `sai` 0.1.x works with Claude Code only. Other agents (Codex, Gemini CLI and others) are planned for 0.2.x. Windows is not supported.
 
-The design and the reason for each decision are in [docs/DESIGN.md](docs/DESIGN.md).
-
 ## License
 
 MIT or Apache-2.0, at your choice.
