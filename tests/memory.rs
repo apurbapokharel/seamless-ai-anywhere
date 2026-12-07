@@ -130,3 +130,122 @@ fn no_memory_folder_means_nothing_to_copy() {
     let (laptop, server) = (TempHome::new(), TempHome::new());
     assert!(plan(&laptop, &server).is_empty());
 }
+
+const ARCHIVE_MEM: &str = ".local/share/sai/archive/-home-apu-Work-app/memory";
+
+#[test]
+fn a_saved_merge_archives_both_originals_first() {
+    let (laptop, server) = (TempHome::new(), TempHome::new());
+    laptop.write(
+        &format!("{MEM}/MEMORY.md"),
+        "- [Style](style.md)\n- [Notes](notes.md)\n",
+    );
+    server.write(&format!("{MEM}/MEMORY.md"), "- [Style](style.md)\n");
+
+    let files = plan(&laptop, &server);
+    let (_, dst) = machines(&laptop, &server);
+    let merged = b"- [Style](style.md)\n- [Notes](notes.md)\n";
+    memory::save_merge(
+        find(&files, "MEMORY.md"),
+        "laptop",
+        &dst,
+        merged,
+        "20261206-183000",
+    )
+    .unwrap();
+
+    assert_eq!(
+        server.read(&format!("{MEM}/MEMORY.md")).as_deref(),
+        Some("- [Style](style.md)\n- [Notes](notes.md)\n")
+    );
+    assert_eq!(
+        server
+            .read(&format!("{ARCHIVE_MEM}/MEMORY.md.20261206-183000"))
+            .as_deref(),
+        Some("- [Style](style.md)\n")
+    );
+    assert_eq!(
+        server
+            .read(&format!(
+                "{ARCHIVE_MEM}/sai-movefrom-laptop-MEMORY.md.20261206-183000"
+            ))
+            .as_deref(),
+        Some("- [Style](style.md)\n- [Notes](notes.md)\n")
+    );
+}
+
+#[test]
+fn a_merge_is_not_saved_when_the_target_changed_since_the_diff() {
+    let (laptop, server) = (TempHome::new(), TempHome::new());
+    laptop.write(&format!("{MEM}/style.md"), "from laptop\n");
+    server.write(&format!("{MEM}/style.md"), "from server\n");
+
+    let files = plan(&laptop, &server);
+    server.write(&format!("{MEM}/style.md"), "Claude wrote this meanwhile\n");
+    let (_, dst) = machines(&laptop, &server);
+    let result = memory::save_merge(
+        find(&files, "style.md"),
+        "laptop",
+        &dst,
+        b"merged\n",
+        "20261206-183000",
+    );
+
+    assert!(result.is_err());
+    assert_eq!(
+        server.read(&format!("{MEM}/style.md")).as_deref(),
+        Some("Claude wrote this meanwhile\n")
+    );
+    assert!(
+        server
+            .read(&format!("{ARCHIVE_MEM}/style.md.20261206-183000"))
+            .is_none()
+    );
+}
+
+#[test]
+fn a_merge_never_overwrites_an_earlier_archive() {
+    let (laptop, server) = (TempHome::new(), TempHome::new());
+    laptop.write(&format!("{MEM}/style.md"), "from laptop\n");
+    server.write(&format!("{MEM}/style.md"), "from server\n");
+    server.write(
+        &format!("{ARCHIVE_MEM}/style.md.20261206-183000"),
+        "an earlier archive\n",
+    );
+
+    let files = plan(&laptop, &server);
+    let (_, dst) = machines(&laptop, &server);
+    let result = memory::save_merge(
+        find(&files, "style.md"),
+        "laptop",
+        &dst,
+        b"merged\n",
+        "20261206-183000",
+    );
+
+    assert!(result.is_err());
+    assert_eq!(
+        server
+            .read(&format!("{ARCHIVE_MEM}/style.md.20261206-183000"))
+            .as_deref(),
+        Some("an earlier archive\n")
+    );
+    assert_eq!(
+        server.read(&format!("{MEM}/style.md")).as_deref(),
+        Some("from server\n")
+    );
+}
+
+#[test]
+fn archive_stamps_are_utc_dates() {
+    use std::time::{Duration, UNIX_EPOCH};
+    // 2026-12-06 18:30:05 UTC, and a leap day.
+    assert_eq!(
+        memory::stamp(UNIX_EPOCH + Duration::from_secs(1_796_581_805)),
+        "20261206-183005"
+    );
+    assert_eq!(
+        memory::stamp(UNIX_EPOCH + Duration::from_secs(1_709_164_800)),
+        "20240229-000000"
+    );
+}

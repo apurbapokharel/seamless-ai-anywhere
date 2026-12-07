@@ -52,7 +52,7 @@ const HELP: &[(&str, &str)] = &[
     ("d", "delete for good, after a confirmation"),
     (
         "t",
-        "transfer: pick a machine and folder, then y copy or m move; space also copies memory",
+        "transfer: pick a machine and folder, then y copy or m move; space also copies memory (then b/t/c/e per differing file)",
     ),
     ("A", "show or hide archived conversations"),
     ("?", "show or hide this help"),
@@ -179,7 +179,38 @@ struct Review {
     target: Arc<dyn Machine>,
     kept_both: usize,
     kept_target: usize,
+    merged: usize,
     failed: Vec<String>,
+    /// A Claude merge running in the background, by its number. Esc stops
+    /// waiting; a late answer is then ignored.
+    waiting: Option<u64>,
+    /// Numbers Claude merges, so a late answer is not taken for a new one.
+    asked: u64,
+    /// A merge to show and confirm.
+    proposal: Option<Proposal>,
+    /// A hand merge that still has markers, to edit again.
+    draft: Option<Vec<u8>>,
+    /// A message shown in the box, such as why a merge failed.
+    note: Option<String>,
+}
+
+impl Review {
+    /// On to the next file.
+    fn next(&mut self) {
+        self.index += 1;
+        self.scroll = 0;
+        self.note = None;
+        self.draft = None;
+    }
+}
+
+/// A merged memory file waiting for yes.
+struct Proposal {
+    merged: Vec<u8>,
+    /// "Claude" or "you".
+    by: &'static str,
+    /// Show the diff against the target's copy, else against the incoming one.
+    vs_target: bool,
 }
 
 /// One machine's conversations and tree.
@@ -246,6 +277,8 @@ enum Msg {
         /// Set when the user asked to copy memory too.
         memory: Option<MemoryOutcome>,
     },
+    /// A Claude merge of a memory file finished: its number and the result.
+    Merged(u64, Result<Vec<u8>, String>),
 }
 
 /// A running transfer, for the progress bar.
@@ -369,7 +402,12 @@ impl App {
                 continue;
             }
             if let Some(r) = self.review.take() {
-                self.review_key(r, key.code);
+                let choosing = r.waiting.is_none() && r.proposal.is_none();
+                if choosing && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E')) {
+                    self.merge_yourself(terminal, r)?;
+                } else {
+                    self.review_key(r, key.code);
+                }
                 continue;
             }
             if let Some(t) = self.transfer.take() {
@@ -494,6 +532,24 @@ impl App {
                 }
             }
             Msg::Progress(p) => self.busy = Some(p),
+            Msg::Merged(id, result) => {
+                if let Some(r) = &mut self.review
+                    && r.waiting == Some(id)
+                {
+                    r.waiting = None;
+                    r.scroll = 0;
+                    match result {
+                        Ok(merged) => {
+                            r.proposal = Some(Proposal {
+                                merged,
+                                by: "Claude",
+                                vs_target: true,
+                            })
+                        }
+                        Err(e) => r.note = Some(format!("Claude could not merge: {e}")),
+                    }
+                }
+            }
             Msg::Transferred {
                 results,
                 target,
@@ -1493,7 +1549,13 @@ impl App {
                     target: target_machine.clone(),
                     kept_both: 0,
                     kept_target: 0,
+                    merged: 0,
                     failed: Vec::new(),
+                    waiting: None,
+                    asked: 0,
+                    proposal: None,
+                    draft: None,
+                    note: None,
                 });
             }
         }
@@ -1506,39 +1568,150 @@ impl App {
 
     /// A key while choosing what happens to a memory file that differs.
     fn review_key(&mut self, mut r: Review, code: KeyCode) {
-        let file = &r.files[r.index];
-        match code {
+        let scroll = |r: &mut Review| match code {
             KeyCode::Char('j') | KeyCode::Down => r.scroll = r.scroll.saturating_add(1),
             KeyCode::Char('k') | KeyCode::Up => r.scroll = r.scroll.saturating_sub(1),
+            _ => {}
+        };
+        if r.waiting.is_some() {
+            // Only Esc: stop waiting for Claude.
+            if code == KeyCode::Esc {
+                r.waiting = None;
+                r.note = Some("Stopped waiting for Claude.".to_string());
+            }
+            self.review = Some(r);
+            return;
+        }
+        if let Some(mut p) = r.proposal.take() {
+            match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    let file = &r.files[r.index];
+                    let stamp = memory::stamp(SystemTime::now());
+                    match memory::save_merge(file, &r.source, r.target.as_ref(), &p.merged, &stamp)
+                    {
+                        Ok(_) => {
+                            r.merged += 1;
+                            r.next();
+                        }
+                        Err(e) => {
+                            r.note = Some(format!("Not saved: {e}"));
+                            r.proposal = Some(p);
+                        }
+                    }
+                }
+                KeyCode::Tab => {
+                    p.vs_target = !p.vs_target;
+                    r.scroll = 0;
+                    r.proposal = Some(p);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    r.scroll = 0;
+                    r.note = Some("Merge not saved.".to_string());
+                }
+                _ => {
+                    scroll(&mut r);
+                    r.proposal = Some(p);
+                }
+            }
+            return self.end_review(r);
+        }
+        let file = &r.files[r.index];
+        match code {
             KeyCode::Char('b') | KeyCode::Char('B') => {
                 match memory::keep_both(file, &r.source, r.target.as_ref()) {
                     Ok(_) => r.kept_both += 1,
                     Err(e) => r.failed.push(format!("{}: {e}", file.name)),
                 }
-                r.index += 1;
-                r.scroll = 0;
+                r.next();
             }
             KeyCode::Char('t') | KeyCode::Char('T') => {
                 r.kept_target += 1;
-                r.index += 1;
-                r.scroll = 0;
+                r.next();
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                r.asked += 1;
+                r.waiting = Some(r.asked);
+                r.note = None;
+                let (id, tx) = (r.asked, self.tx.clone());
+                let (name, source) = (file.name.clone(), r.source.clone());
+                let target = r.target.name().to_string();
+                let (ours, theirs) = (file.target_bytes.clone(), file.source_bytes.clone());
+                std::thread::spawn(move || {
+                    let result = memory::merge_with_claude(&name, &target, &ours, &source, &theirs);
+                    let _ = tx.send(Msg::Merged(id, result.map_err(|e| e.to_string())));
+                });
             }
             // Keep the target's version of this file and every one left.
             KeyCode::Esc => {
                 r.kept_target += r.files.len() - r.index;
                 r.index = r.files.len();
             }
-            _ => {}
+            _ => scroll(&mut r),
         }
+        self.end_review(r)
+    }
+
+    /// Merge by hand: both copies with markers in the user's editor. The
+    /// result is shown as a diff and saved only after yes.
+    fn merge_yourself(&mut self, terminal: &mut DefaultTerminal, mut r: Review) -> io::Result<()> {
+        let file = &r.files[r.index];
+        let text = match r.draft.take() {
+            Some(draft) => draft,
+            None => memory::conflict_text(
+                &file.target_bytes,
+                &file.source_bytes,
+                &format!("{}'s copy", r.target.name()),
+                &format!("the copy from {}", r.source),
+            )
+            .into_bytes(),
+        };
+        match edit_in_editor(terminal, &file.name, &text) {
+            Ok(edited) if memory::has_markers(&edited) => {
+                r.draft = Some(edited);
+                r.note = Some(
+                    "Markers (<<<<<<< or >>>>>>>) are still there. Press e to edit again."
+                        .to_string(),
+                );
+            }
+            Ok(edited) => {
+                r.note = None;
+                r.scroll = 0;
+                r.proposal = Some(Proposal {
+                    merged: edited,
+                    by: "you",
+                    vs_target: true,
+                });
+            }
+            Err(e) => r.note = Some(format!("Could not run the editor: {e}")),
+        }
+        self.review = Some(r);
+        Ok(())
+    }
+
+    /// Keep reviewing while files are left; else say what happened.
+    fn end_review(&mut self, r: Review) {
         if r.index < r.files.len() {
             self.review = Some(r);
             return;
         }
         let target = r.target.name();
-        let mut message = format!(
-            "Memory: {} kept both (saved as sai-movefrom-{}-…), {} kept {target}'s.",
-            r.kept_both, r.source, r.kept_target
-        );
+        let mut parts = Vec::new();
+        if r.merged > 0 {
+            parts.push(format!(
+                "{} merged (originals archived on {target})",
+                r.merged
+            ));
+        }
+        if r.kept_both > 0 {
+            parts.push(format!(
+                "{} kept both (saved as sai-movefrom-{}-…)",
+                r.kept_both, r.source
+            ));
+        }
+        if r.kept_target > 0 {
+            parts.push(format!("{} kept {target}'s", r.kept_target));
+        }
+        let mut message = format!("Memory: {}.", parts.join(", "));
         if let Some(first) = r.failed.first() {
             message.push_str(&format!(" {} failed. First: {first}", r.failed.len()));
         }
@@ -2413,41 +2586,96 @@ fn copy_memory(
     outcome
 }
 
-/// A memory file that differs: its diff, and the choice.
+/// A memory file that differs: its diff and the choice, Claude at work,
+/// or a merge to confirm.
 fn draw_review(f: &mut ratatui::Frame, r: &Review) {
     let file = &r.files[r.index];
     let target = r.target.name();
+    let theirs = format!("the copy from {}", r.source);
     let mut lines = vec![
         Line::from(format!(
             "{} differs between {} and {target}.",
             file.name, r.source
         ))
         .bold(),
-        Line::from(vec![
-            Span::raw("- only in "),
-            Span::raw(format!("{target}'s copy")).fg(Color::Red),
-            Span::raw("   + only in "),
-            Span::raw(format!("the copy from {}", r.source)).fg(Color::Green),
-        ]),
-        Line::from(format!(
-            "Keep both saves the copy from {} as sai-movefrom-{}-{}; MEMORY.md is not changed.",
-            r.source, r.source, file.name
-        ))
-        .dim(),
-        Line::default(),
     ];
-    for (sign, text) in memory::diff(&file.target_bytes, &file.source_bytes) {
+    let (old, new, old_label, new_label, keys): (&[u8], &[u8], String, String, String) = match &r
+        .proposal
+    {
+        Some(p) => {
+            let (old, label) = if p.vs_target {
+                (&file.target_bytes, format!("{target}'s copy"))
+            } else {
+                (&file.source_bytes, theirs.clone())
+            };
+            lines.push(
+                Line::from(format!(
+                    "Merged by {}. Showing the merge against {label} (Tab: against the other).",
+                    p.by
+                ))
+                .fg(Color::Cyan),
+            );
+            lines.push(
+                Line::from(format!(
+                    "y saves it as {}; both originals are archived on {target} first.",
+                    file.name
+                ))
+                .dim(),
+            );
+            (
+                old,
+                &p.merged,
+                label,
+                "the merge".to_string(),
+                " y: save · Tab: other diff · n: back · j/k: scroll ".to_string(),
+            )
+        }
+        None => {
+            lines.push(
+                Line::from(format!(
+                    "Keep both saves the copy from {} as sai-movefrom-{}-{}.",
+                    r.source, r.source, file.name
+                ))
+                .dim(),
+            );
+            let keys = if r.waiting.is_some() {
+                " Claude is merging… · Esc: stop waiting ".to_string()
+            } else {
+                format!(
+                    " b: keep both · t: keep {target}'s · c: merge with Claude · e: merge yourself · Esc: keep {target}'s for the rest "
+                )
+            };
+            (
+                &file.target_bytes,
+                &file.source_bytes,
+                format!("{target}'s copy"),
+                theirs.clone(),
+                keys,
+            )
+        }
+    };
+    if let Some(note) = &r.note {
+        lines.push(Line::from(note.clone()).fg(Color::Yellow));
+    }
+    if r.waiting.is_some() {
+        lines.push(Line::from("Claude is merging the two copies…").fg(Color::Cyan));
+    }
+    lines.push(Line::from(vec![
+        Span::raw("- only in "),
+        Span::raw(old_label).fg(Color::Red),
+        Span::raw("   + only in "),
+        Span::raw(new_label).fg(Color::Green),
+    ]));
+    lines.push(Line::default());
+    for (sign, text) in memory::diff(old, new) {
         lines.push(match sign {
             Sign::Same => Line::from(format!("  {text}")),
             Sign::Removed => Line::from(format!("- {text}")).fg(Color::Red),
             Sign::Added => Line::from(format!("+ {text}")).fg(Color::Green),
         });
     }
-    let keys = format!(
-        " b: keep both · t: keep {target}'s · j/k: scroll · Esc: keep {target}'s for the rest "
-    );
     let area = f.area();
-    let width = area.width.saturating_sub(8).min(100);
+    let width = area.width.saturating_sub(8).min(120);
     // Room for the lines, counting long ones that wrap, up to the screen.
     let inner = width.saturating_sub(2).max(1) as usize;
     let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(inner)).sum();
@@ -2461,7 +2689,7 @@ fn draw_review(f: &mut ratatui::Frame, r: &Review) {
             .block(
                 Block::bordered()
                     .title(format!(
-                        " Memory differs ({} of {}) ",
+                        " Memory differs ({} of {}) · j/k: scroll ",
                         r.index + 1,
                         r.files.len()
                     ))
@@ -2469,6 +2697,37 @@ fn draw_review(f: &mut ratatui::Frame, r: &Review) {
             ),
         rect,
     );
+}
+
+/// Let the user edit `text` in `$VISUAL`, `$EDITOR` or `vi`, in a file
+/// only they can read, and return what they saved. The file is removed after.
+fn edit_in_editor(terminal: &mut DefaultTerminal, name: &str, text: &[u8]) -> io::Result<Vec<u8>> {
+    use std::io::Write;
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = dir.join(format!("sai-merge-{}-{name}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(&path)?.write_all(text)?;
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".to_string());
+    let status = with_terminal(terminal, || {
+        // Through sh, so an editor with arguments ("code --wait") works.
+        std::process::Command::new("sh")
+            .args(["-c", &format!("{editor} \"$1\""), "sh"])
+            .arg(&path)
+            .status()
+    });
+    let edited = std::fs::read(&path);
+    let _ = std::fs::remove_file(&path);
+    match status? {
+        s if s.success() => edited,
+        s => Err(io::Error::other(format!("{editor} exited with {s}"))),
+    }
 }
 
 /// Projects whose folder no longer exists on the machine.
