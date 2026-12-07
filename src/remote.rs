@@ -292,6 +292,17 @@ fi
 exit 0
 "#;
 
+/// `$1` is the phrase, the rest are folders. Only `<dir>/<project>/*.jsonl`.
+/// grep exits 1 when nothing matches, which is not an error here.
+const GREP: &str = r#"
+p=$1; shift
+for d in "$@"; do
+  [ -d "$d" ] || continue
+  find "$d" -mindepth 2 -maxdepth 2 -type f -name '*.jsonl' -exec grep -F -i -H -e "$p" -- {} +
+done
+exit 0
+"#;
+
 const READ: &str = r#"[ -e "$1" ] || exit 2; cat -- "$1""#;
 
 /// The `filter_lines` script: for each file, a line with the separator,
@@ -428,6 +439,20 @@ impl Machine for RemoteMachine {
             )));
         }
         Ok(result)
+    }
+
+    fn grep(&self, dirs: &[PathBuf], phrase: &str) -> io::Result<Vec<(PathBuf, String)>> {
+        let mut args = vec![phrase.to_string()];
+        args.extend(dirs.iter().map(|d| path_arg(d)));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = self.run_ok(GREP, &args, None)?;
+        let text = String::from_utf8_lossy(&out);
+        // `grep -H` prints `<file>:<line>`. File names here have no `:`.
+        Ok(text
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .map(|(file, line)| (PathBuf::from(file), line.to_string()))
+            .collect())
     }
 
     fn exists(&self, path: &Path) -> bool {

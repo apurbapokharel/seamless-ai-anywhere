@@ -1,6 +1,6 @@
 //! The terminal UI: machines, project tree, preview.
 
-use crate::claude_store::{self, Session};
+use crate::claude_store::{self, Session, Snippet};
 use crate::keys::{self, PublicKey};
 use crate::machine::Machine;
 use crate::machines::{self, SshConfig};
@@ -53,6 +53,10 @@ const HELP: &[(&str, &str)] = &[
     (
         "t",
         "transfer: pick a machine and folder, then y copy or m move; space also copies memory (then b/t/c/e per differing file)",
+    ),
+    (
+        "/",
+        "search what you and Claude wrote, on every machine (case ignored; archived too when A is on)",
     ),
     ("A", "show or hide archived conversations"),
     ("?", "show or hide this help"),
@@ -138,12 +142,16 @@ enum Dialog {
 
 /// An action waiting for the user to confirm it, with the dry-run list.
 struct Confirm {
+    /// The machine the conversations are on.
+    machine: Arc<dyn Machine>,
     action: Action,
     targets: Vec<Session>,
 }
 
 /// A transfer being set up: the target folder browser, then the plan.
 struct Transfer {
+    /// The machine the conversations come from.
+    source: Arc<dyn Machine>,
     sessions: Vec<Session>,
     /// The machines to choose from: `local`, then the shown machines.
     machines: Vec<String>,
@@ -201,6 +209,143 @@ impl Review {
         self.scroll = 0;
         self.note = None;
         self.draft = None;
+    }
+}
+
+/// A search and its results, shown in place of the tree.
+struct Search {
+    /// Typing the phrase; Enter runs it.
+    typing: bool,
+    phrase: String,
+    /// Which run the results are for, so a late answer is ignored.
+    run: u64,
+    /// Each machine searched, in the machines column's order, and how it went.
+    machines: Vec<(String, Searched)>,
+    found: Vec<Found>,
+    rows: Vec<SearchRow>,
+    list: ListState,
+    /// The conversation (machine, id) the cursor was on when the search ran
+    /// again, to go back to once its machine answers.
+    want: Option<(String, String)>,
+}
+
+/// How the search went on one machine.
+enum Searched {
+    Running,
+    Done,
+    /// Not searched, or it failed: why.
+    Skipped(String),
+}
+
+/// A conversation that matched.
+struct Found {
+    /// The machine it is on.
+    machine: String,
+    session: Session,
+    snippets: Vec<Snippet>,
+}
+
+/// A line of the results: a machine heading (index into `machines`), a
+/// project heading, or a conversation (index into `found`).
+enum SearchRow {
+    Machine(usize),
+    Project(String),
+    Found(usize),
+}
+
+impl Search {
+    fn new() -> Self {
+        Self {
+            typing: true,
+            phrase: String::new(),
+            run: 0,
+            machines: Vec::new(),
+            found: Vec::new(),
+            rows: Vec::new(),
+            list: ListState::default(),
+            want: None,
+        }
+    }
+
+    /// Some machine is still searching.
+    fn running(&self) -> bool {
+        self.machines
+            .iter()
+            .any(|(_, s)| matches!(s, Searched::Running))
+    }
+
+    /// The conversation under the cursor.
+    fn selected(&self) -> Option<&Found> {
+        match self.rows.get(self.list.selected()?)? {
+            SearchRow::Found(i) => self.found.get(*i),
+            _ => None,
+        }
+    }
+
+    /// A machine's results arrived.
+    fn add(&mut self, machine: &str, result: Result<Vec<(Session, Vec<Snippet>)>, String>) {
+        let state = match result {
+            Ok(found) => {
+                self.found
+                    .extend(found.into_iter().map(|(session, snippets)| Found {
+                        machine: machine.to_string(),
+                        session,
+                        snippets,
+                    }));
+                Searched::Done
+            }
+            Err(e) => Searched::Skipped(e),
+        };
+        if let Some((_, s)) = self.machines.iter_mut().find(|(m, _)| m == machine) {
+            *s = state;
+        }
+        self.rebuild();
+    }
+
+    /// Rows: each machine, its projects newest first, their conversations
+    /// newest first. The cursor stays on the same conversation.
+    fn rebuild(&mut self) {
+        // By machine and id: archive and restore move the file, the id stays.
+        let before = self.want.clone().or_else(|| {
+            self.selected()
+                .map(|f| (f.machine.clone(), f.session.id.clone()))
+        });
+        self.found
+            .sort_by_key(|f| std::cmp::Reverse(f.session.modified));
+        let mut rows = Vec::new();
+        for (m, (machine, _)) in self.machines.iter().enumerate() {
+            rows.push(SearchRow::Machine(m));
+            let mut projects: Vec<&str> = Vec::new();
+            for f in self.found.iter().filter(|f| &f.machine == machine) {
+                if !projects.contains(&f.session.project_path.as_str()) {
+                    projects.push(&f.session.project_path);
+                }
+            }
+            for project in projects {
+                rows.push(SearchRow::Project(project.to_string()));
+                for (i, f) in self.found.iter().enumerate() {
+                    if &f.machine == machine && f.session.project_path == project {
+                        rows.push(SearchRow::Found(i));
+                    }
+                }
+            }
+        }
+        self.rows = rows;
+        let at = |(machine, id): &(String, String)| {
+            self.rows.iter().position(|r| {
+                matches!(r, SearchRow::Found(i)
+                    if &self.found[*i].machine == machine && &self.found[*i].session.id == id)
+            })
+        };
+        let first = self
+            .rows
+            .iter()
+            .position(|r| matches!(r, SearchRow::Found(_)));
+        let found = before.as_ref().and_then(at);
+        if found.is_some() || !self.running() {
+            self.want = None;
+        }
+        self.list.select(found.or(first));
     }
 }
 
@@ -272,6 +417,7 @@ enum Msg {
     /// A transfer finished: each conversation's title and result.
     Transferred {
         results: Vec<(String, Result<Done, String>)>,
+        source: String,
         target: Arc<dyn Machine>,
         move_it: bool,
         /// Set when the user asked to copy memory too.
@@ -279,6 +425,9 @@ enum Msg {
     },
     /// A Claude merge of a memory file finished: its number and the result.
     Merged(u64, Result<Vec<u8>, String>),
+    /// A machine's search finished: the run number, the machine, and the
+    /// conversations that matched with their snippets.
+    Searched(u64, String, Result<Vec<(Session, Vec<Snippet>)>, String>),
 }
 
 /// A running transfer, for the progress bar.
@@ -299,6 +448,10 @@ pub struct App {
     transfer: Option<Transfer>,
     /// Memory files that differ, after a transfer.
     review: Option<Review>,
+    /// A search, shown in place of the tree.
+    search: Option<Search>,
+    /// Numbers search runs.
+    searches: u64,
     /// A transfer running in the background. Keys wait until it is done.
     busy: Option<Progress>,
     dialog: Option<Dialog>,
@@ -339,6 +492,8 @@ impl App {
             transfer: None,
             busy: None,
             review: None,
+            search: None,
+            searches: 0,
             dialog: None,
             focus: Focus::Tree,
             ssh,
@@ -416,10 +571,14 @@ impl App {
             }
             if let Some(confirm) = self.confirm.take() {
                 if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
-                    self.run_action(confirm.action, confirm.targets);
+                    self.run_action(confirm.machine, confirm.action, confirm.targets);
                 } else {
                     self.set_status("Cancelled.", false);
                 }
+                continue;
+            }
+            if let Some(search) = self.search.take() {
+                self.search_key(terminal, search, key.code)?;
                 continue;
             }
             match key.code {
@@ -439,6 +598,7 @@ impl App {
                 {
                     self.switch_focus(terminal)?
                 }
+                KeyCode::Char('/') => self.search = Some(Search::new()),
                 _ if self.focus == Focus::Machines => self.machines_key(key.code),
                 KeyCode::Enter => self.resume(terminal)?,
                 KeyCode::Char(' ') => self.toggle_mark(),
@@ -532,6 +692,13 @@ impl App {
                 }
             }
             Msg::Progress(p) => self.busy = Some(p),
+            Msg::Searched(run, machine, result) => {
+                if let Some(search) = &mut self.search
+                    && search.run == run
+                {
+                    search.add(&machine, result);
+                }
+            }
             Msg::Merged(id, result) => {
                 if let Some(r) = &mut self.review
                     && r.waiting == Some(id)
@@ -552,12 +719,13 @@ impl App {
             }
             Msg::Transferred {
                 results,
+                source,
                 target,
                 move_it,
                 memory,
             } => {
                 self.busy = None;
-                self.transferred(results, target, move_it, memory);
+                self.transferred(results, &source, target, move_it, memory);
             }
         }
     }
@@ -1051,13 +1219,25 @@ impl App {
     /// with a dry-run list. Archive and restore of one conversation do not:
     /// they can be undone.
     fn request(&mut self, action: Action) {
-        let targets: Vec<Session> = self
-            .targets()
+        self.request_for(action, self.targets());
+    }
+
+    /// Start an action on these conversations.
+    fn request_for(&mut self, action: Action, targets: Vec<Session>) {
+        self.request_on(self.pane.machine.clone(), action, targets);
+    }
+
+    /// Start an action on conversations on `machine`.
+    fn request_on(&mut self, machine: Arc<dyn Machine>, action: Action, targets: Vec<Session>) {
+        let picked = !targets.is_empty();
+        let targets: Vec<Session> = targets
             .into_iter()
             .filter(|s| action.applies_to(s))
             .collect();
         if targets.is_empty() {
             let why = match action {
+                Action::Archive if picked => "It is already archived.",
+                Action::Restore if picked => "It is not archived.",
                 Action::Restore => "Select an archived conversation first.",
                 _ => "Select a conversation first.",
             };
@@ -1065,18 +1245,22 @@ impl App {
             return;
         }
         if action == Action::Delete || !self.pane.marked.is_empty() {
-            self.confirm = Some(Confirm { action, targets });
+            self.confirm = Some(Confirm {
+                machine,
+                action,
+                targets,
+            });
         } else {
-            self.run_action(action, targets);
+            self.run_action(machine, action, targets);
         }
     }
 
-    fn run_action(&mut self, action: Action, targets: Vec<Session>) {
+    fn run_action(&mut self, machine: Arc<dyn Machine>, action: Action, targets: Vec<Session>) {
         let near = targets[0].project_path.clone();
         let mut done = 0;
         let mut failed = Vec::new();
         for s in &targets {
-            let m = self.pane.machine.as_ref();
+            let m = machine.as_ref();
             let result = match action {
                 Action::Archive => ops::archive(m, s),
                 Action::Restore => ops::restore(m, s),
@@ -1087,8 +1271,8 @@ impl App {
                 Err(e) => failed.push(format!("\"{}\": {e}", s.title)),
             }
         }
-        self.pane.marked.clear();
-        self.reload(&near);
+        self.refresh_machine(machine.name(), &near);
+        self.search_again();
         let message = match (done, failed.as_slice()) {
             (_, []) if targets.len() == 1 => format!("{}: {}", action.done(), targets[0].title),
             (n, []) => format!("{} {n} conversations.", action.done()),
@@ -1113,11 +1297,23 @@ impl App {
                 return Ok(());
             }
         };
+        let machine = self.pane.machine.name().to_string();
+        self.resume_session(terminal, &machine, s)
+    }
+
+    /// Run `claude --resume` for `s` on `machine`.
+    fn resume_session(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        machine: &str,
+        s: Session,
+    ) -> io::Result<()> {
         let why_not = if s.archived {
             Some("it is archived. Press u to restore it first.")
         } else if s.open {
             Some("it is already open in a running Claude.")
-        } else if self.pane.missing.contains(&s.project_path) {
+        } else if machine == self.pane.machine.name() && self.pane.missing.contains(&s.project_path)
+        {
             Some("its project folder no longer exists.")
         } else {
             None
@@ -1127,8 +1323,8 @@ impl App {
             return Ok(());
         }
 
-        if let Some(alias) = self.selected_machine().map(str::to_string) {
-            return self.resume_remote(terminal, &alias, &s);
+        if machine != "local" {
+            return self.resume_remote(terminal, machine, &s);
         }
         let result = with_terminal(terminal, || {
             Ok(std::process::Command::new("claude")
@@ -1138,7 +1334,7 @@ impl App {
                 .status())
         })?;
 
-        self.reload(&s.project_path);
+        self.refresh_machine("local", &s.project_path);
         match result {
             Ok(status) if status.success() => {
                 self.set_status(&format!("Back from Claude: {}", s.title), false)
@@ -1146,6 +1342,125 @@ impl App {
             Ok(status) => self.set_status(&format!("Claude exited with {status}."), true),
             Err(e) => self.set_status(&format!("Cannot start claude: {e}"), true),
         }
+        Ok(())
+    }
+
+    /// Start the search typed in the search box on every machine in the
+    /// machines column, each in the background. A machine that is not
+    /// connected is skipped and marked. The archive is searched too when
+    /// archived conversations are shown.
+    fn run_search(&mut self, search: &mut Search) {
+        self.searches += 1;
+        search.run = self.searches;
+        search.typing = false;
+        search.want = search
+            .selected()
+            .map(|f| (f.machine.clone(), f.session.id.clone()));
+        search.found.clear();
+        search.machines.clear();
+        let mut names = vec!["local".to_string()];
+        names.extend(self.shown.iter().cloned());
+        for name in names {
+            let skip = match self.reach.get(&name) {
+                _ if name == "local" => None,
+                Some(Reach::Online) => None,
+                Some(Reach::Checking) => Some("still being checked; search again".to_string()),
+                Some(Reach::NeedsLogin(_)) => Some("needs a login: c connects".to_string()),
+                Some(Reach::Offline(why)) => Some(format!("cannot reach: {why}")),
+                None => Some("not checked: r checks it".to_string()),
+            };
+            if let Some(why) = skip {
+                search.machines.push((name, Searched::Skipped(why)));
+                continue;
+            }
+            search.machines.push((name.clone(), Searched::Running));
+            let machine = self.machine_named(&name);
+            let read = self.read_sessions(&name);
+            let (tx, run) = (self.tx.clone(), self.searches);
+            let (phrase, archived) = (search.phrase.clone(), self.show_archived);
+            std::thread::spawn(move || {
+                let result = search_machine(machine.as_ref(), &phrase, archived, read);
+                let _ = tx.send(Msg::Searched(run, name, result.map_err(|e| e.to_string())));
+            });
+        }
+        search.rebuild();
+    }
+
+    /// After an action, run the open search again so its results are current.
+    fn search_again(&mut self) {
+        if let Some(mut search) = self.search.take() {
+            if !search.typing {
+                self.run_search(&mut search);
+            }
+            self.search = Some(search);
+        }
+    }
+
+    /// A key in the search box or the results.
+    fn search_key(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        mut search: Search,
+        code: KeyCode,
+    ) -> io::Result<()> {
+        if search.typing {
+            match code {
+                KeyCode::Esc => return Ok(()),
+                KeyCode::Enter if search.phrase.trim().is_empty() => return Ok(()),
+                KeyCode::Enter => self.run_search(&mut search),
+                code => edit_text(&mut search.phrase, code),
+            }
+            self.search = Some(search);
+            return Ok(());
+        }
+        let selected = search
+            .selected()
+            .map(|f| (f.machine.clone(), f.session.clone()));
+        let i = search.list.selected().unwrap_or(0);
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => return Ok(()),
+            KeyCode::Char('/') => search.typing = true,
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let Some(next) = (i + 1..search.rows.len())
+                    .find(|&n| matches!(search.rows[n], SearchRow::Found(_)))
+                {
+                    search.list.select(Some(next));
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if let Some(prev) = (0..i)
+                    .rev()
+                    .find(|&n| matches!(search.rows[n], SearchRow::Found(_)))
+                {
+                    search.list.select(Some(prev));
+                }
+            }
+            KeyCode::Enter
+            | KeyCode::Char('a')
+            | KeyCode::Char('u')
+            | KeyCode::Char('d')
+            | KeyCode::Char('t') => {
+                // The action may read the search again, so put it back first.
+                self.search = Some(search);
+                let Some((name, s)) = selected else {
+                    return Ok(());
+                };
+                let machine = self.machine_named(&name);
+                match code {
+                    KeyCode::Enter => {
+                        self.resume_session(terminal, &name, s)?;
+                        self.search_again();
+                    }
+                    KeyCode::Char('a') => self.request_on(machine, Action::Archive, vec![s]),
+                    KeyCode::Char('u') => self.request_on(machine, Action::Restore, vec![s]),
+                    KeyCode::Char('t') => self.start_transfer_of(machine, vec![s]),
+                    _ => self.request_on(machine, Action::Delete, vec![s]),
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.search = Some(search);
         Ok(())
     }
 
@@ -1175,7 +1490,7 @@ impl App {
             }
             Ok(code)
         })?;
-        self.reload(&s.project_path);
+        self.refresh_machine(alias, &s.project_path);
         match code {
             Ok(Some(0)) => {
                 self.set_status(&format!("Back from Claude on {alias}: {}", s.title), false)
@@ -1243,7 +1558,12 @@ impl App {
     /// Start a transfer of the selection, or of the conversation under the
     /// cursor: first choose the target machine.
     fn start_transfer(&mut self) {
-        let sessions: Vec<Session> = self.targets().into_iter().filter(|s| !s.archived).collect();
+        self.start_transfer_of(self.pane.machine.clone(), self.targets());
+    }
+
+    /// Start a transfer of `sessions` on `source`: first choose the target.
+    fn start_transfer_of(&mut self, source: Arc<dyn Machine>, sessions: Vec<Session>) {
+        let sessions: Vec<Session> = sessions.into_iter().filter(|s| !s.archived).collect();
         if sessions.is_empty() {
             self.set_status("Select a conversation that is not archived first.", true);
             return;
@@ -1252,9 +1572,10 @@ impl App {
         machines.extend(self.shown.iter().cloned());
         let here = machines
             .iter()
-            .position(|m| m == self.pane.machine.name())
+            .position(|m| m == source.name())
             .unwrap_or(0);
         self.transfer = Some(Transfer {
+            source,
             sessions,
             machines,
             machine_list: ListState::default().with_selected(Some(here)),
@@ -1272,8 +1593,8 @@ impl App {
     fn choose_target(&mut self, t: &mut Transfer) {
         let i = t.machine_list.selected().unwrap_or(0);
         let name = t.machines[i].clone();
-        let target: Arc<dyn Machine> = if name == self.pane.machine.name() {
-            self.pane.machine.clone()
+        let target: Arc<dyn Machine> = if name == t.source.name() {
+            t.source.clone()
         } else if name == "local" {
             self.local.clone()
         } else if self.reach.get(&name) == Some(&Reach::Online) {
@@ -1331,6 +1652,7 @@ impl App {
         if let Some(plans) = t.plans.take() {
             let target = t.target.clone().expect("a plan has a target");
             let memory = t.memory.then(|| t.folder.clone());
+            let source = t.source.clone();
             match code {
                 KeyCode::Char(' ') => {
                     t.memory = !t.memory;
@@ -1338,10 +1660,10 @@ impl App {
                     self.transfer = Some(t);
                 }
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    self.run_transfer(plans, target, false, memory)
+                    self.run_transfer(source, plans, target, false, memory)
                 }
                 KeyCode::Char('m') | KeyCode::Char('M') => {
-                    self.run_transfer(plans, target, true, memory)
+                    self.run_transfer(source, plans, target, true, memory)
                 }
                 _ => self.set_status("Transfer cancelled.", false),
             }
@@ -1396,7 +1718,7 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                let source = self.pane.machine.clone();
+                let source = t.source.clone();
                 let target = t.target.clone().expect("browsing has a target");
                 t.plans = Some(
                     t.sessions
@@ -1421,12 +1743,12 @@ impl App {
     /// too, after the conversations; it is copied, never moved.
     fn run_transfer(
         &mut self,
+        source: Arc<dyn Machine>,
         plans: Vec<(Session, Result<Plan, String>)>,
         target: Arc<dyn Machine>,
         move_it: bool,
         memory: Option<String>,
     ) {
-        let source = self.pane.machine.clone();
         let tx = self.tx.clone();
         let count = plans.len();
         let first = Progress {
@@ -1473,6 +1795,7 @@ impl App {
             let memory = memory.map(|folder| copy_memory(source, &plans, target, &folder));
             let _ = tx.send(Msg::Transferred {
                 results,
+                source: source.name().to_string(),
                 target: target_arc,
                 move_it,
                 memory,
@@ -1484,6 +1807,7 @@ impl App {
     fn transferred(
         &mut self,
         results: Vec<(String, Result<Done, String>)>,
+        source: &str,
         target_machine: Arc<dyn Machine>,
         move_it: bool,
         memory: Option<MemoryOutcome>,
@@ -1545,7 +1869,7 @@ impl App {
                     files: m.differ,
                     index: 0,
                     scroll: 0,
-                    source: self.pane.machine.name().to_string(),
+                    source: source.to_string(),
                     target: target_machine.clone(),
                     kept_both: 0,
                     kept_target: 0,
@@ -1563,6 +1887,8 @@ impl App {
         let near = self.current_folder().unwrap_or_default();
         self.reload(&near);
         self.forget_target(target);
+        self.forget_target(source);
+        self.search_again();
         self.set_status(&message, !failed.is_empty() || memory_failed);
     }
 
@@ -1716,6 +2042,41 @@ impl App {
             message.push_str(&format!(" {} failed. First: {first}", r.failed.len()));
         }
         self.set_status(&message, !r.failed.is_empty());
+    }
+
+    /// After a change on `machine`: read the shown machine again near
+    /// `near`, or forget another machine's list so it is read when next shown.
+    fn refresh_machine(&mut self, machine: &str, near: &str) {
+        if machine == self.pane.machine.name() {
+            self.pane.marked.clear();
+            self.reload(near);
+        } else {
+            self.forget_target(machine);
+        }
+    }
+
+    /// A machine by name: the shown one, `local`, a read one, or a new
+    /// connection to a remote.
+    fn machine_named(&self, name: &str) -> Arc<dyn Machine> {
+        if name == self.pane.machine.name() {
+            self.pane.machine.clone()
+        } else if name == "local" {
+            self.local.clone()
+        } else if let Some(pane) = self.panes.get(name) {
+            pane.machine.clone()
+        } else {
+            Arc::new(RemoteMachine::new(name))
+        }
+    }
+
+    /// A machine's conversations, if they have been read.
+    fn read_sessions(&self, name: &str) -> Option<Vec<Session>> {
+        let pane = if name == self.pane.machine.name() {
+            Some(&self.pane)
+        } else {
+            self.panes.get(name)
+        };
+        pane.filter(|p| p.loaded).map(|p| p.sessions.clone())
     }
 
     /// After a transfer, the target machine's list is out of date. A remote
@@ -1885,10 +2246,17 @@ impl App {
             let color = if *error { Color::Red } else { Color::Green };
             block = block.title_bottom(Line::from(format!(" {text} ")).fg(color));
         }
-        let tree_list = List::new(items)
-            .block(block)
-            .highlight_style(cursor_style(self.focus == Focus::Tree));
-        f.render_stateful_widget(tree_list, tree_area, &mut self.pane.list);
+        match &mut self.search {
+            Some(search) if !search.typing => {
+                draw_results(f, search, tree_area, self.status.as_ref());
+            }
+            _ => {
+                let tree_list = List::new(items)
+                    .block(block)
+                    .highlight_style(cursor_style(self.focus == Focus::Tree));
+                f.render_stateful_widget(tree_list, tree_area, &mut self.pane.list);
+            }
+        }
 
         let marks: Vec<Span<'static>> = match &self.transfer {
             Some(t) => t.machines.iter().map(|m| self.machine_mark(m)).collect(),
@@ -1897,7 +2265,15 @@ impl App {
         match &mut self.transfer {
             Some(t) if t.target.is_none() => draw_machine_choice(f, t, marks, preview),
             Some(t) => draw_browser(f, t, preview),
-            None => f.render_widget(self.preview(), preview),
+            None => match &self.search {
+                Some(search) if !search.typing => draw_snippets(f, search, preview),
+                _ => f.render_widget(self.preview(), preview),
+            },
+        }
+        if let Some(search) = &self.search
+            && search.typing
+        {
+            draw_search_box(f, search, self.show_archived);
         }
 
         if let Some(Transfer {
@@ -2728,6 +3104,201 @@ fn edit_in_editor(terminal: &mut DefaultTerminal, name: &str, text: &[u8]) -> io
         s if s.success() => edited,
         s => Err(io::Error::other(format!("{editor} exited with {s}"))),
     }
+}
+
+/// Search one machine and match each hit to its conversation. `read` is
+/// the machine's conversations if they were read already; they are read
+/// again when a hit is not among them (a conversation that is new since).
+fn search_machine(
+    machine: &dyn Machine,
+    phrase: &str,
+    archived: bool,
+    read: Option<Vec<Session>>,
+) -> io::Result<Vec<(Session, Vec<Snippet>)>> {
+    let hits = claude_store::search(machine, phrase, archived)?;
+    if hits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sessions = match read {
+        Some(sessions)
+            if hits
+                .iter()
+                .all(|h| sessions.iter().any(|s| s.file == h.file)) =>
+        {
+            sessions
+        }
+        _ => claude_store::list_sessions(machine)?,
+    };
+    Ok(hits
+        .into_iter()
+        .filter_map(|h| {
+            let s = sessions.iter().find(|s| s.file == h.file)?;
+            Some((s.clone(), h.snippets))
+        })
+        .collect())
+}
+
+/// The search phrase being typed.
+fn draw_search_box(f: &mut ratatui::Frame, search: &Search, archived: bool) {
+    let rect = centered(f.area(), 70, 3);
+    let what = if archived {
+        "conversations, archived too"
+    } else {
+        "conversations"
+    };
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw("› "),
+            Span::raw(search.phrase.clone()),
+            Span::raw("█"),
+        ]))
+        .block(
+            Block::bordered()
+                .title(format!(" Search {what} on every machine (case ignored) "))
+                .title_bottom(" Enter: search · Esc: cancel "),
+        ),
+        rect,
+    );
+}
+
+/// The results, in place of the tree: projects, and their conversations.
+fn draw_results(
+    f: &mut ratatui::Frame,
+    search: &mut Search,
+    area: Rect,
+    status: Option<&(String, bool)>,
+) {
+    let items: Vec<ListItem> = search
+        .rows
+        .iter()
+        .map(|row| match row {
+            SearchRow::Machine(m) => {
+                let (name, state) = &search.machines[*m];
+                let n = search.found.iter().filter(|f| &f.machine == name).count();
+                let (mark, text) = match state {
+                    Searched::Running => (Span::raw("… ").dark_gray(), "searching…".to_string()),
+                    Searched::Done => (
+                        Span::raw("● ").fg(Color::Green),
+                        format!("{n} conversation{}", plural(n)),
+                    ),
+                    Searched::Skipped(why) => {
+                        (Span::raw("✗ ").fg(Color::Red), format!("skipped: {why}"))
+                    }
+                };
+                ListItem::new(Line::from(vec![
+                    mark,
+                    Span::raw(name.clone()).bold().fg(Color::Cyan),
+                    Span::raw(format!("  {text}")).dim(),
+                ]))
+            }
+            SearchRow::Project(path) => ListItem::new(Line::from(format!("  {path}")).bold()),
+            SearchRow::Found(i) => {
+                let f = &search.found[*i];
+                let n = f.snippets.len();
+                let mut line = Line::from(vec![
+                    Span::raw(format!("    {}", f.session.title)),
+                    Span::raw(format!(
+                        "  {n} match{} · {}",
+                        if n == 1 { "" } else { "es" },
+                        ago(f.session.modified)
+                    ))
+                    .dim(),
+                ]);
+                if f.session.archived {
+                    line = line.dark_gray();
+                }
+                ListItem::new(line)
+            }
+        })
+        .collect();
+    let n = search.found.len();
+    let title = format!(
+        " Search \"{}\": {n} conversation{}{} ",
+        search.phrase,
+        plural(n),
+        if search.running() {
+            " · searching…"
+        } else {
+            ""
+        }
+    );
+    let mut block = Block::bordered().title(title);
+    block = match status {
+        Some((text, error)) => block.title_bottom(Line::from(format!(" {text} ")).fg(if *error {
+            Color::Red
+        } else {
+            Color::Green
+        })),
+        None => block.title_bottom(
+            " Enter resume · t transfer · a archive · u restore · d delete · / search · Esc back ",
+        ),
+    };
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(cursor_style(true));
+    f.render_stateful_widget(list, area, &mut search.list);
+}
+
+/// The snippets of the conversation under the cursor, the phrase marked.
+fn draw_snippets(f: &mut ratatui::Frame, search: &Search, area: Rect) {
+    let mut lines = Vec::new();
+    match search.selected() {
+        Some(found) => {
+            lines.push(Line::from(found.session.title.clone()).bold());
+            lines.push(
+                Line::from(format!("{}:{}", found.machine, found.session.project_path)).dim(),
+            );
+            if found.session.archived {
+                lines.push(Line::from("archived: u restores it").dark_gray());
+            }
+            for s in &found.snippets {
+                lines.push(Line::default());
+                let who = if s.by_user {
+                    Span::raw("you: ").fg(Color::Cyan).bold()
+                } else {
+                    Span::raw("claude: ").fg(Color::Magenta).bold()
+                };
+                let mut spans = vec![who];
+                spans.extend(marked(&s.text, &search.phrase));
+                lines.push(Line::from(spans));
+            }
+        }
+        None if search.running() => lines.push(Line::from("Searching…").dim()),
+        None => lines.push(Line::from("No conversation matched.").dim()),
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title(" Matches ")),
+        area,
+    );
+}
+
+/// `text` with every match of `phrase` (case ignored) in yellow.
+fn marked(text: &str, phrase: &str) -> Vec<Span<'static>> {
+    let lower = text.to_lowercase();
+    let needle = phrase.trim().to_lowercase();
+    // Lowercasing can change byte lengths; then mark nothing.
+    if needle.is_empty() || lower.len() != text.len() {
+        return vec![Span::raw(text.to_string())];
+    }
+    let mut spans = Vec::new();
+    let mut rest = 0;
+    for (at, _) in lower.match_indices(&needle) {
+        if at < rest || !text.is_char_boundary(at) || !text.is_char_boundary(at + needle.len()) {
+            continue;
+        }
+        spans.push(Span::raw(text[rest..at].to_string()));
+        spans.push(
+            Span::raw(text[at..at + needle.len()].to_string())
+                .fg(Color::Yellow)
+                .bold(),
+        );
+        rest = at + needle.len();
+    }
+    spans.push(Span::raw(text[rest..].to_string()));
+    spans
 }
 
 /// Projects whose folder no longer exists on the machine.

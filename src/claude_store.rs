@@ -304,6 +304,140 @@ fn parse(text: &str) -> ParsedInfo {
     info
 }
 
+/// Conversations on a machine that hold `phrase` in what the user typed or
+/// in Claude's reply text, ignoring case. Tool calls, tool output, thinking
+/// and harness lines do not count. With `archived`, `sai`'s archive is
+/// searched too. One `Hit` per conversation file, in the order found.
+pub fn search(machine: &dyn Machine, phrase: &str, archived: bool) -> io::Result<Vec<Hit>> {
+    let phrase = phrase.trim();
+    if phrase.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut dirs = vec![PathBuf::from(PROJECTS_DIR)];
+    if archived {
+        dirs.push(PathBuf::from(ARCHIVE_DIR));
+    }
+    let needle = phrase.to_lowercase();
+    let mut hits: Vec<Hit> = Vec::new();
+    for (file, line) in machine.grep(&dirs, phrase)? {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let (by_user, texts) = match v.get("type").and_then(Value::as_str) {
+            Some("user") => (true, user_texts(&v)),
+            Some("assistant") => (false, reply_texts(&v)),
+            _ => continue,
+        };
+        for text in texts {
+            let Some(snippet) = snippet(text, &needle) else {
+                continue;
+            };
+            let snippet = Snippet {
+                by_user,
+                text: snippet,
+            };
+            match hits.iter_mut().find(|h| h.file == file) {
+                Some(hit) => hit.snippets.push(snippet),
+                None => hits.push(Hit {
+                    file: file.clone(),
+                    snippets: vec![snippet],
+                }),
+            }
+        }
+    }
+    Ok(hits)
+}
+
+/// One conversation that matched a search.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    /// The conversation file, relative to home.
+    pub file: PathBuf,
+    pub snippets: Vec<Snippet>,
+}
+
+/// A piece of text around one match.
+#[derive(Debug, Clone)]
+pub struct Snippet {
+    /// Typed by the user, else written by Claude.
+    pub by_user: bool,
+    /// One line, with the match in it.
+    pub text: String,
+}
+
+/// How many characters a snippet keeps before and after the match.
+const SNIPPET_BEFORE: usize = 60;
+const SNIPPET_AFTER: usize = 140;
+
+/// The text around the first match of `needle` (lowercase), on one line,
+/// or `None` if the text does not hold it.
+fn snippet(text: &str, needle: &str) -> Option<String> {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = one_line.chars().collect();
+    let lower: Vec<char> = chars.iter().flat_map(|c| c.to_lowercase()).collect();
+    let needle: Vec<char> = needle.chars().collect();
+    // Lowercasing can change the length of some letters; then show the start.
+    let at = if lower.len() == chars.len() {
+        lower
+            .windows(needle.len())
+            .position(|w| w == needle.as_slice())?
+    } else if one_line
+        .to_lowercase()
+        .contains(&needle.iter().collect::<String>())
+    {
+        0
+    } else {
+        return None;
+    };
+    let start = at.saturating_sub(SNIPPET_BEFORE);
+    let end = (at + needle.len() + SNIPPET_AFTER).min(chars.len());
+    let mut out: String = chars[start..end].iter().collect();
+    if start > 0 {
+        out.insert(0, '…');
+    }
+    if end < chars.len() {
+        out.push('…');
+    }
+    Some(out)
+}
+
+/// Every piece of text the user typed on a user line. Tool results, meta
+/// lines, compact summaries and harness text (starting with `<`) are left out.
+fn user_texts(v: &Value) -> Vec<&str> {
+    let flag = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+    if flag("isMeta") || flag("isCompactSummary") {
+        return Vec::new();
+    }
+    let typed = |t: &&str| {
+        let t = t.trim();
+        !t.is_empty() && !t.starts_with('<') && !t.starts_with("[Request interrupted")
+    };
+    match v.get("message").and_then(|m| m.get("content")) {
+        Some(Value::String(s)) => [s.as_str()].into_iter().filter(typed).collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|i| i.get("text").and_then(Value::as_str))
+            .filter(typed)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The reply text of an assistant line: its `text` blocks, not tool calls
+/// or thinking.
+fn reply_texts(v: &Value) -> Vec<&str> {
+    match v.get("message").and_then(|m| m.get("content")) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|i| i.get("text").and_then(Value::as_str))
+            .collect(),
+        Some(Value::String(s)) => vec![s.as_str()],
+        _ => Vec::new(),
+    }
+}
+
 /// The text the user typed, or `None` for tool results, meta lines and commands.
 fn user_prompt(v: &Value) -> Option<String> {
     // Meta lines and the summary Claude writes when it compacts are not prompts.

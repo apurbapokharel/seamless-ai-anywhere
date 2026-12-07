@@ -65,6 +65,12 @@ pub trait Machine: Send + Sync {
     /// entry per file, in order. A file that cannot be read gives an empty entry.
     fn filter_lines(&self, files: &[PathBuf], filter: &LineFilter) -> io::Result<Vec<Filtered>>;
 
+    /// Search the conversation files directly inside each project folder of
+    /// `dirs` (`<dir>/<project>/<id>.jsonl`, not the sidecar folders) for
+    /// lines holding `phrase`, ignoring case. Returns each matching line with
+    /// its file, relative to home. A missing folder gives nothing.
+    fn grep(&self, dirs: &[PathBuf], phrase: &str) -> io::Result<Vec<(PathBuf, String)>>;
+
     /// Whether a path exists. An absolute path is a path on the machine;
     /// a relative path is relative to the home folder.
     fn exists(&self, path: &Path) -> bool;
@@ -172,6 +178,32 @@ impl Machine for LocalMachine {
                 out
             })
             .collect())
+    }
+
+    fn grep(&self, dirs: &[PathBuf], phrase: &str) -> io::Result<Vec<(PathBuf, String)>> {
+        let needle = phrase.to_lowercase();
+        let mut found = Vec::new();
+        for dir in dirs {
+            for project in self.list_dir(dir)?.into_iter().filter(|e| e.is_dir) {
+                let folder = dir.join(&project.name);
+                for file in self.list_dir(&folder)? {
+                    if file.is_dir || !file.name.ends_with(".jsonl") {
+                        continue;
+                    }
+                    let path = folder.join(&file.name);
+                    let Ok(bytes) = std::fs::read(self.abs(&path)) else {
+                        continue;
+                    };
+                    // Lossy, like grep: a bad byte must not hide the whole file.
+                    for line in String::from_utf8_lossy(&bytes).lines() {
+                        if line.to_lowercase().contains(&needle) {
+                            found.push((path.clone(), line.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(found)
     }
 
     fn write_bytes(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
