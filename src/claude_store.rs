@@ -299,7 +299,9 @@ fn parse(text: &str) -> ParsedInfo {
 
 /// The text the user typed, or `None` for tool results, meta lines and commands.
 fn user_prompt(v: &Value) -> Option<String> {
-    if v.get("isMeta").and_then(Value::as_bool) == Some(true) {
+    // Meta lines and the summary Claude writes when it compacts are not prompts.
+    let flag = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+    if flag("isMeta") || flag("isCompactSummary") {
         return None;
     }
     let content = v.get("message")?.get("content")?;
@@ -313,8 +315,9 @@ fn user_prompt(v: &Value) -> Option<String> {
         _ => return None,
     };
     let text = text.trim();
-    // Slash commands and other harness text start with a tag.
-    if text.is_empty() || text.starts_with('<') {
+    // Slash commands and other harness text start with a tag;
+    // interrupt notes start with "[Request interrupted".
+    if text.is_empty() || text.starts_with('<') || text.starts_with("[Request interrupted") {
         return None;
     }
     let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
