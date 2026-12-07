@@ -11,6 +11,13 @@ use std::time::SystemTime;
 /// Where Claude Code keeps conversations, relative to the home folder.
 pub const PROJECTS_DIR: &str = ".claude/projects";
 
+/// A project's memory folder, inside its folder under `PROJECTS_DIR`.
+/// `MEMORY.md` in it is Claude's index of the other files.
+pub const MEMORY_DIR: &str = "memory";
+
+/// The memory index. `sai` never changes it on the target.
+pub const MEMORY_INDEX: &str = "MEMORY.md";
+
 /// Where `sai` keeps archived conversations, relative to the home folder.
 /// Same layout as `PROJECTS_DIR`. Claude does not look here, so archived
 /// conversations do not appear in `claude --resume`.

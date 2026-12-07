@@ -4,6 +4,7 @@ use crate::claude_store::{self, Session};
 use crate::keys::{self, PublicKey};
 use crate::machine::Machine;
 use crate::machines::{self, SshConfig};
+use crate::memory::{self, MemoryFile, MemoryVerdict, Sign};
 use crate::ops;
 use crate::remote::{Reach, RemoteMachine};
 use crate::transfer::{self, Done, Plan, Verdict};
@@ -51,7 +52,7 @@ const HELP: &[(&str, &str)] = &[
     ("d", "delete for good, after a confirmation"),
     (
         "t",
-        "transfer: pick a machine and folder, then y copy or m move",
+        "transfer: pick a machine and folder, then y copy or m move; space also copies memory",
     ),
     ("A", "show or hide archived conversations"),
     ("?", "show or hide this help"),
@@ -156,6 +157,29 @@ struct Transfer {
     list: ListState,
     /// Once a folder is chosen: what will happen to each conversation.
     plans: Option<Vec<(Session, Result<Plan, String>)>>,
+    /// Copy the projects' memory too. Off unless the user turns it on.
+    memory: bool,
+}
+
+/// What the memory step of a transfer did, and the files that differ.
+struct MemoryOutcome {
+    copied: usize,
+    same: usize,
+    differ: Vec<MemoryFile>,
+    failed: Vec<String>,
+}
+
+/// Choosing, one by one, what happens to memory files that differ.
+struct Review {
+    files: Vec<MemoryFile>,
+    index: usize,
+    scroll: u16,
+    /// The source machine's name, for `sai-movefrom-<name>-…`.
+    source: String,
+    target: Arc<dyn Machine>,
+    kept_both: usize,
+    kept_target: usize,
+    failed: Vec<String>,
 }
 
 /// One machine's conversations and tree.
@@ -217,8 +241,10 @@ enum Msg {
     /// A transfer finished: each conversation's title and result.
     Transferred {
         results: Vec<(String, Result<Done, String>)>,
-        target: String,
+        target: Arc<dyn Machine>,
         move_it: bool,
+        /// Set when the user asked to copy memory too.
+        memory: Option<MemoryOutcome>,
     },
 }
 
@@ -238,6 +264,8 @@ struct Progress {
 pub struct App {
     confirm: Option<Confirm>,
     transfer: Option<Transfer>,
+    /// Memory files that differ, after a transfer.
+    review: Option<Review>,
     /// A transfer running in the background. Keys wait until it is done.
     busy: Option<Progress>,
     dialog: Option<Dialog>,
@@ -277,6 +305,7 @@ impl App {
             confirm: None,
             transfer: None,
             busy: None,
+            review: None,
             dialog: None,
             focus: Focus::Tree,
             ssh,
@@ -337,6 +366,10 @@ impl App {
             }
             if let Some(dialog) = self.dialog.take() {
                 self.dialog_key(dialog, key.code);
+                continue;
+            }
+            if let Some(r) = self.review.take() {
+                self.review_key(r, key.code);
                 continue;
             }
             if let Some(t) = self.transfer.take() {
@@ -465,9 +498,10 @@ impl App {
                 results,
                 target,
                 move_it,
+                memory,
             } => {
                 self.busy = None;
-                self.transferred(results, &target, move_it);
+                self.transferred(results, target, move_it, memory);
             }
         }
     }
@@ -1173,6 +1207,7 @@ impl App {
             entries: Vec::new(),
             list: ListState::default(),
             plans: None,
+            memory: false,
         });
     }
 
@@ -1239,9 +1274,19 @@ impl App {
     fn transfer_key(&mut self, mut t: Transfer, code: KeyCode) {
         if let Some(plans) = t.plans.take() {
             let target = t.target.clone().expect("a plan has a target");
+            let memory = t.memory.then(|| t.folder.clone());
             match code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => self.run_transfer(plans, target, false),
-                KeyCode::Char('m') | KeyCode::Char('M') => self.run_transfer(plans, target, true),
+                KeyCode::Char(' ') => {
+                    t.memory = !t.memory;
+                    t.plans = Some(plans);
+                    self.transfer = Some(t);
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.run_transfer(plans, target, false, memory)
+                }
+                KeyCode::Char('m') | KeyCode::Char('M') => {
+                    self.run_transfer(plans, target, true, memory)
+                }
                 _ => self.set_status("Transfer cancelled.", false),
             }
             return;
@@ -1316,11 +1361,14 @@ impl App {
 
     /// Carry out a confirmed plan, as a copy or a move, in the background,
     /// with a progress bar. The user saw any "older" warning in the plan.
+    /// With `memory` (the target folder), the projects' memory is copied
+    /// too, after the conversations; it is copied, never moved.
     fn run_transfer(
         &mut self,
         plans: Vec<(Session, Result<Plan, String>)>,
         target: Arc<dyn Machine>,
         move_it: bool,
+        memory: Option<String>,
     ) {
         let source = self.pane.machine.clone();
         let tx = self.tx.clone();
@@ -1335,6 +1383,7 @@ impl App {
         };
         self.busy = Some(first.clone());
         std::thread::spawn(move || {
+            let target_arc = target.clone();
             let (source, target) = (source.as_ref(), target.as_ref());
             let total = plans
                 .iter()
@@ -1365,10 +1414,12 @@ impl App {
                 };
                 results.push((s.title.clone(), result.map_err(|e| e.to_string())));
             }
+            let memory = memory.map(|folder| copy_memory(source, &plans, target, &folder));
             let _ = tx.send(Msg::Transferred {
                 results,
-                target: target.name().to_string(),
+                target: target_arc,
                 move_it,
+                memory,
             });
         });
     }
@@ -1377,9 +1428,12 @@ impl App {
     fn transferred(
         &mut self,
         results: Vec<(String, Result<Done, String>)>,
-        target: &str,
+        target_machine: Arc<dyn Machine>,
         move_it: bool,
+        memory: Option<MemoryOutcome>,
     ) {
+        let target = target_machine.name().to_string();
+        let target = target.as_str();
         let done: Vec<&Done> = results
             .iter()
             .filter_map(|(_, r)| r.as_ref().ok())
@@ -1410,11 +1464,85 @@ impl App {
         if let Some(first) = failed.first() {
             message.push_str(&format!(" {} failed. First: {first}", failed.len()));
         }
+        let mut memory_failed = false;
+        if let Some(m) = memory {
+            let mut parts = Vec::new();
+            for (n, what) in [
+                (m.copied, "copied"),
+                (m.same, "already there"),
+                (m.differ.len(), "differ"),
+            ] {
+                if n > 0 {
+                    parts.push(format!("{n} {what}"));
+                }
+            }
+            if parts.is_empty() {
+                parts.push("none to copy".to_string());
+            }
+            message.push_str(&format!(" Memory: {}.", parts.join(", ")));
+            if let Some(first) = m.failed.first() {
+                memory_failed = true;
+                message.push_str(&format!(" {} failed. First: {first}", m.failed.len()));
+            }
+            if !m.differ.is_empty() {
+                self.review = Some(Review {
+                    files: m.differ,
+                    index: 0,
+                    scroll: 0,
+                    source: self.pane.machine.name().to_string(),
+                    target: target_machine.clone(),
+                    kept_both: 0,
+                    kept_target: 0,
+                    failed: Vec::new(),
+                });
+            }
+        }
         self.pane.marked.clear();
         let near = self.current_folder().unwrap_or_default();
         self.reload(&near);
         self.forget_target(target);
-        self.set_status(&message, !failed.is_empty());
+        self.set_status(&message, !failed.is_empty() || memory_failed);
+    }
+
+    /// A key while choosing what happens to a memory file that differs.
+    fn review_key(&mut self, mut r: Review, code: KeyCode) {
+        let file = &r.files[r.index];
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => r.scroll = r.scroll.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => r.scroll = r.scroll.saturating_sub(1),
+            KeyCode::Char('b') | KeyCode::Char('B') => {
+                match memory::keep_both(file, &r.source, r.target.as_ref()) {
+                    Ok(_) => r.kept_both += 1,
+                    Err(e) => r.failed.push(format!("{}: {e}", file.name)),
+                }
+                r.index += 1;
+                r.scroll = 0;
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                r.kept_target += 1;
+                r.index += 1;
+                r.scroll = 0;
+            }
+            // Keep the target's version of this file and every one left.
+            KeyCode::Esc => {
+                r.kept_target += r.files.len() - r.index;
+                r.index = r.files.len();
+            }
+            _ => {}
+        }
+        if r.index < r.files.len() {
+            self.review = Some(r);
+            return;
+        }
+        let target = r.target.name();
+        let mut message = format!(
+            "Memory: {} kept both (saved as sai-movefrom-{}-…), {} kept {target}'s.",
+            r.kept_both, r.source, r.kept_target
+        );
+        if let Some(first) = r.failed.first() {
+            message.push_str(&format!(" {} failed. First: {first}", r.failed.len()));
+        }
+        self.set_status(&message, !r.failed.is_empty());
     }
 
     /// After a transfer, the target machine's list is out of date. A remote
@@ -1606,7 +1734,11 @@ impl App {
             ..
         }) = &self.transfer
         {
-            draw_plan(f, plans, target.name(), folder);
+            let memory = self.transfer.as_ref().is_some_and(|t| t.memory);
+            draw_plan(f, plans, target.name(), folder, memory);
+        }
+        if let Some(r) = &self.review {
+            draw_review(f, r);
         }
         if let Some(confirm) = &self.confirm {
             draw_confirm(f, confirm);
@@ -2174,12 +2306,13 @@ fn draw_plan(
     plans: &[(Session, Result<Plan, String>)],
     machine: &str,
     folder: &str,
+    memory: bool,
 ) {
     let area = f.area();
     let width = area.width.saturating_sub(8).min(100);
     let room = area.height.saturating_sub(10) as usize / 2;
     let shown = plans.len().min(room.max(1));
-    let height = (shown * 2 + 7).min(area.height as usize) as u16;
+    let height = (shown * 2 + 9).min(area.height as usize) as u16;
     let rect = centered(area, width, height);
 
     let older = plans
@@ -2220,16 +2353,120 @@ fn draw_plan(
     if shown < plans.len() {
         lines.push(Line::from(format!("…and {} more", plans.len() - shown)).dim());
     }
-    let bottom = if older {
-        " y: copy · m: move (archive the originals after) · also replaces newer copies · other key: cancel "
+    lines.push(Line::default());
+    lines.push(if memory {
+        Line::from("[x] also copy the projects' memory (copied, never moved)").fg(Color::Cyan)
     } else {
-        " y: copy · m: move (archive the originals after) · any other key: cancel "
+        Line::from("[ ] also copy the projects' memory").dim()
+    });
+    let bottom = if older {
+        " y: copy · m: move (archive the originals after) · space: memory · also replaces newer copies · other key: cancel "
+    } else {
+        " y: copy · m: move (archive the originals after) · space: memory · any other key: cancel "
     };
     f.render_widget(Clear, rect);
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .block(Block::bordered().title(" transfer ").title_bottom(bottom)),
+        rect,
+    );
+}
+
+/// The memory step of a transfer, in the background thread: compare the
+/// memory of each source project with the target folder's, copy new files,
+/// and return the ones that differ for the user to decide.
+fn copy_memory(
+    source: &dyn Machine,
+    plans: &[(Session, Result<Plan, String>)],
+    target: &dyn Machine,
+    folder: &str,
+) -> MemoryOutcome {
+    let mut outcome = MemoryOutcome {
+        copied: 0,
+        same: 0,
+        differ: Vec::new(),
+        failed: Vec::new(),
+    };
+    let mut dirs: Vec<&str> = plans.iter().map(|(s, _)| s.project_dir.as_str()).collect();
+    dirs.sort();
+    dirs.dedup();
+    for dir in dirs {
+        let files = match memory::plan(source, dir, target, folder) {
+            Ok(files) => files,
+            Err(e) => {
+                outcome.failed.push(format!("{dir}: {e}"));
+                continue;
+            }
+        };
+        for file in files {
+            match file.verdict {
+                MemoryVerdict::Identical => outcome.same += 1,
+                MemoryVerdict::Differs => outcome.differ.push(file),
+                MemoryVerdict::New => match memory::copy_new(&file, target) {
+                    Ok(()) => outcome.copied += 1,
+                    Err(e) => outcome.failed.push(format!("{}: {e}", file.name)),
+                },
+            }
+        }
+    }
+    outcome
+}
+
+/// A memory file that differs: its diff, and the choice.
+fn draw_review(f: &mut ratatui::Frame, r: &Review) {
+    let file = &r.files[r.index];
+    let target = r.target.name();
+    let mut lines = vec![
+        Line::from(format!(
+            "{} differs between {} and {target}.",
+            file.name, r.source
+        ))
+        .bold(),
+        Line::from(vec![
+            Span::raw("- only in "),
+            Span::raw(format!("{target}'s copy")).fg(Color::Red),
+            Span::raw("   + only in "),
+            Span::raw(format!("the copy from {}", r.source)).fg(Color::Green),
+        ]),
+        Line::from(format!(
+            "Keep both saves the copy from {} as sai-movefrom-{}-{}; MEMORY.md is not changed.",
+            r.source, r.source, file.name
+        ))
+        .dim(),
+        Line::default(),
+    ];
+    for (sign, text) in memory::diff(&file.target_bytes, &file.source_bytes) {
+        lines.push(match sign {
+            Sign::Same => Line::from(format!("  {text}")),
+            Sign::Removed => Line::from(format!("- {text}")).fg(Color::Red),
+            Sign::Added => Line::from(format!("+ {text}")).fg(Color::Green),
+        });
+    }
+    let keys = format!(
+        " b: keep both · t: keep {target}'s · j/k: scroll · Esc: keep {target}'s for the rest "
+    );
+    let area = f.area();
+    let width = area.width.saturating_sub(8).min(100);
+    // Room for the lines, counting long ones that wrap, up to the screen.
+    let inner = width.saturating_sub(2).max(1) as usize;
+    let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(inner)).sum();
+    let height = (rows as u16 + 2).min(area.height.saturating_sub(4));
+    let rect = centered(area, width, height);
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((r.scroll, 0))
+            .block(
+                Block::bordered()
+                    .title(format!(
+                        " Memory differs ({} of {}) ",
+                        r.index + 1,
+                        r.files.len()
+                    ))
+                    .title_bottom(keys),
+            ),
         rect,
     );
 }

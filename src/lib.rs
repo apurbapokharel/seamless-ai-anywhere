@@ -4,6 +4,7 @@ pub mod claude_store;
 pub mod keys;
 pub mod machine;
 pub mod machines;
+pub mod memory;
 pub mod ops;
 pub mod remote;
 pub mod transfer;

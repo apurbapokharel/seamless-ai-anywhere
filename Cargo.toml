@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 ratatui = "0.30.2"
 serde_json = "1.0.154"
+similar = "3.2.1"
 
 # The profile that 'dist' will build with
 [profile.dist]
