@@ -66,7 +66,9 @@ Your machines come from the hosts in your `~/.ssh/config`. Press `n` to add a ma
 
 ## Status
 
-`sai` 0.1.x works with Claude Code only. Other agents (Codex, Gemini CLI and others) are planned for 0.2.x. Windows is not supported.
+`sai` works with Claude Code only. Windows is not supported.
+
+Support for other agents (Codex, Gemini CLI, opencode) and an agent picker for the memory merge are open for contributions: see the [help wanted issues](https://github.com/apurbapokharel/seamless-ai-anywhere/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22). Pull requests are welcome.
 
 ## License
 
